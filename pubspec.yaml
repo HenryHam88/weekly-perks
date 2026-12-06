@@ -1,7 +1,7 @@
 name: weekly_perks
 description: "每周一词条：每周装备一个成长词条，打卡、记录、AI 推荐。"
 publish_to: 'none'
-version: 0.1.1+2
+version: 0.1.2+3
 
 environment:
   sdk: ^3.14.0

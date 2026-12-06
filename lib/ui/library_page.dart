@@ -6,9 +6,9 @@ import '../core/models.dart';
 import '../core/spec.dart';
 import '../core/time.dart';
 import '../services/checks.dart';
-import '../services/providers.dart';
+import '../services/settings.dart';
 import '../state.dart';
-import 'llm_settings_page.dart';
+import 'ai_settings_page.dart';
 import 'perk_detail_page.dart';
 import 'perk_editor_page.dart';
 import 'picker.dart';
@@ -41,9 +41,7 @@ class _LibraryPageState extends State<LibraryPage> {
           builder: (c) => FloatingActionButton.extended(
             onPressed: () async {
               final st = context.read<AppState>();
-              await Navigator.of(
-                context,
-              ).push(MaterialPageRoute(builder: (_) => const PerkEditorPage()));
+              await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PerkEditorPage()));
               await st.refresh();
             },
             icon: const Icon(Icons.add),
@@ -64,41 +62,21 @@ class _Mine extends StatelessWidget {
     final repo = st.repo;
     final week = Clock.thisWeek();
     final weekly = repo.perkById(repo.plan(week).perkId);
-    final perms = repo.libraryPerks
-        .where((p) => p.permanentNowOrSoon(week) && p.id != weekly?.id)
-        .toList();
-    final rest = repo.libraryPerks
-        .where((p) => p.id != weekly?.id && !perms.contains(p))
-        .toList();
+    final perms = repo.libraryPerks.where((p) => p.permanentNowOrSoon(week) && p.id != weekly?.id).toList();
+    final rest = repo.libraryPerks.where((p) => p.id != weekly?.id && !perms.contains(p)).toList();
     final archived = repo.perks.where((p) => p.archived).toList();
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 90),
       children: [
         const SectionTitle('本周'),
-        if (weekly != null)
-          PerkTile(weekly, badge: '本周')
-        else
-          const Text('  还没选本周词条', style: TextStyle(color: C.sub)),
-        if (perms.isNotEmpty) ...[
-          const SectionTitle('永久装备中'),
-          for (final p in perms)
-            PerkTile(p, badge: p.permanentIn(week) ? '永久' : '下周起永久'),
-        ],
+        if (weekly != null) PerkTile(weekly, badge: '本周') else const Text('  还没选本周词条', style: TextStyle(color: C.sub)),
+        if (perms.isNotEmpty) ...[const SectionTitle('永久装备中'), for (final p in perms) PerkTile(p, badge: p.permanentIn(week) ? '永久' : '下周起永久')],
         SectionTitle('库中（${rest.length}）'),
-        for (final p in rest)
-          PerkTile(
-            p,
-            badge: p.source == 'template'
-                ? '模板'
-                : (p.source == 'ai' ? 'AI' : null),
-          ),
+        for (final p in rest) PerkTile(p, badge: p.source == 'template' ? '模板' : (p.source == 'ai' ? 'AI' : null)),
         if (archived.isNotEmpty)
           ExpansionTile(
             tilePadding: EdgeInsets.zero,
-            title: Text(
-              '已归档（${archived.length}）',
-              style: const TextStyle(color: C.sub, fontSize: 13),
-            ),
+            title: Text('已归档（${archived.length}）', style: const TextStyle(color: C.sub, fontSize: 13)),
             children: [
               for (final p in archived)
                 ListTile(
@@ -130,9 +108,7 @@ class PerkTile extends StatelessWidget {
     child: Box(
       onTap: () async {
         final st = context.read<AppState>();
-        await Navigator.of(
-          context,
-        ).push(MaterialPageRoute(builder: (_) => PerkDetailPage(perkId: p.id)));
+        await Navigator.of(context).push(MaterialPageRoute(builder: (_) => PerkDetailPage(perkId: p.id)));
         await st.refresh();
       },
       child: Row(
@@ -145,13 +121,7 @@ class PerkTile extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Text(
-                      p.name,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 15,
-                      ),
-                    ),
+                    Text(p.name, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
                     if (badge != null) Tag(badge!),
                   ],
                 ),
@@ -201,10 +171,7 @@ class _RecsTabState extends State<RecsTab> {
       final st = context.read<AppState>();
       final s = st.settings;
       final n = DateTime.now();
-      if (s.recEnabled &&
-          s.lastRecDay != Clock.today() &&
-          n.hour * 60 + n.minute >= s.recHour * 60 + s.recMinute &&
-          s.client(LlmUse.general) != null) {
+      if (s.recEnabled && s.lastRecDay != Clock.today() && n.hour * 60 + n.minute >= s.recHour * 60 + s.recMinute && s.client(LlmUse.general) != null) {
         await _run(force: false);
       }
     });
@@ -235,17 +202,12 @@ class _RecsTabState extends State<RecsTab> {
 
   Future<void> _add(Rec r) async {
     final st = context.read<AppState>();
-    final res = perkFromSpec(
-      r.spec,
-      existingNames: {for (final p in st.repo.libraryPerks) p.name},
-    );
+    final res = perkFromSpec(r.spec, existingNames: {for (final p in st.repo.libraryPerks) p.name});
     if (res.perk == null) {
       toast(context, res.dropped.join('；'));
       return;
     }
-    final saved = await Navigator.of(context).push<Perk>(
-      MaterialPageRoute(builder: (_) => PerkEditorPage(draft: res.perk)),
-    );
+    final saved = await Navigator.of(context).push<Perk>(MaterialPageRoute(builder: (_) => PerkEditorPage(draft: res.perk)));
     if (saved == null) return;
     r.status = 'added';
     await st.repo.db.saveRec(r);
@@ -270,11 +232,7 @@ class _RecsTabState extends State<RecsTab> {
                 const Text('还没配置 AI 模型。配置后每天会根据你的词条和打卡数据推荐新词条。'),
                 TextButton(
                   onPressed: () async {
-                    await Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const LlmSettingsPage(),
-                      ),
-                    );
+                    await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AiSettingsPage()));
                     await st.refresh();
                   },
                   child: const Text('去配置'),
@@ -295,22 +253,13 @@ class _RecsTabState extends State<RecsTab> {
             ),
             FilledButton.tonalIcon(
               onPressed: running || !ok ? null : () => _run(),
-              icon: running
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.refresh),
+              icon: running ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.refresh),
               label: const Text('立即刷新'),
             ),
           ],
         ),
         const SizedBox(height: 4),
-        const Text(
-          '推荐不会自动生效：预览后点「加入词条库」才会进你的库。',
-          style: TextStyle(fontSize: 12, color: C.sub),
-        ),
+        const Text('推荐不会自动生效：预览后点「加入词条库」才会进你的库。', style: TextStyle(fontSize: 12, color: C.sub)),
         const SizedBox(height: 10),
         if (recs.isEmpty && !running)
           const Padding(
@@ -338,44 +287,24 @@ class _RecsTabState extends State<RecsTab> {
           children: [
             Row(
               children: [
-                Text(
-                  '${r.spec['icon'] ?? '⭐'}',
-                  style: const TextStyle(fontSize: 24),
-                ),
+                Text('${r.spec['icon'] ?? '⭐'}', style: const TextStyle(fontSize: 24)),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    r.name,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  child: Text(r.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                 ),
                 Tag(r.web ? '已联网' : '未联网'),
                 if (r.status == 'added') const Tag('已加入'),
               ],
             ),
-            if ('${r.spec['goal'] ?? ''}'.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text('${r.spec['goal']}'),
-              ),
+            if ('${r.spec['goal'] ?? ''}'.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text('${r.spec['goal']}')),
             if (r.reason.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '依据：${r.reason}',
-                  style: const TextStyle(fontSize: 12, color: C.sageDark),
-                ),
+                child: Text('依据：${r.reason}', style: const TextStyle(fontSize: 12, color: C.sageDark)),
               ),
             const SizedBox(height: 6),
             for (final i in items.take(6))
-              if (i is Map)
-                Text(
-                  '· ${i['title'] ?? ''}',
-                  style: const TextStyle(fontSize: 12, color: C.sub),
-                ),
+              if (i is Map) Text('· ${i['title'] ?? ''}', style: const TextStyle(fontSize: 12, color: C.sub)),
             if (sources.isNotEmpty) ...[
               const SizedBox(height: 6),
               Wrap(
@@ -391,10 +320,7 @@ class _RecsTabState extends State<RecsTab> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 11),
                       ),
-                      onPressed: () => launchUrl(
-                        Uri.parse('${x['url']}'),
-                        mode: LaunchMode.externalApplication,
-                      ),
+                      onPressed: () => launchUrl(Uri.parse('${x['url']}'), mode: LaunchMode.externalApplication),
                     ),
                 ],
               ),
@@ -410,11 +336,7 @@ class _RecsTabState extends State<RecsTab> {
                   },
                   child: const Text('忽略'),
                 ),
-                if (r.status != 'added')
-                  FilledButton(
-                    onPressed: () => _add(r),
-                    child: const Text('预览并加入词条库'),
-                  ),
+                if (r.status != 'added') FilledButton(onPressed: () => _add(r), child: const Text('预览并加入词条库')),
               ],
             ),
           ],

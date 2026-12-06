@@ -6,7 +6,6 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:weekly_perks/core/db.dart';
 import 'package:weekly_perks/core/models.dart';
 import 'package:weekly_perks/core/time.dart';
-import 'package:weekly_perks/services/providers.dart';
 import 'package:weekly_perks/services/repo.dart';
 import 'package:weekly_perks/services/settings.dart';
 
@@ -41,11 +40,11 @@ void main() {
     expect(repo.weekIndex('2026-12-07'), 1);
     expect(repo.perksOn('2026-12-09'), isEmpty);
     expect(repo.pendingSettlements(), isEmpty);
-    // 默认服务商 DeepSeek，但没有密钥 → 客户端为空
+    // 默认自动建一个未启用的 DeepSeek 渠道 → 功能不可用
     final why = <String>[];
-    expect(repo.settings.providers.single.kind, 'deepseek');
+    expect(repo.settings.channels.single.provider, 'deepseek');
     expect(repo.settings.client(LlmUse.general, why: why), isNull);
-    expect(why.single, contains('密钥'));
+    expect(why.single, contains('未启用'));
   });
 
   test('一周走完：打卡、统计、结算、永久装备、下一周', () async {

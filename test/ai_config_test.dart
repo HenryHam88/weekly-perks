@@ -1,5 +1,9 @@
+// v0.1.2 AI 配置（照搬 Proma）：渠道与模型、拉取合并、迁移、搜索链、工具循环、重试策略、调用计数、每日推荐单次运行。
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -7,650 +11,703 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:weekly_perks/core/db.dart';
 import 'package:weekly_perks/core/time.dart';
+import 'package:weekly_perks/services/ai/channels.dart';
+import 'package:weekly_perks/services/ai/chat.dart';
+import 'package:weekly_perks/services/ai/chat_runner.dart';
+import 'package:weekly_perks/services/ai/search/search.dart';
 import 'package:weekly_perks/services/checks.dart';
-import 'package:weekly_perks/services/llm.dart';
-import 'package:weekly_perks/services/providers.dart';
 import 'package:weekly_perks/services/repo.dart';
 import 'package:weekly_perks/services/settings.dart';
 
-http.Response _json(Object body, [int code = 200]) => http.Response(
-  jsonEncode(body),
-  code,
-  headers: {'content-type': 'application/json; charset=utf-8'},
+const _sseHeaders = {'content-type': 'text/event-stream; charset=utf-8'};
+const _jsonHeaders = {'content-type': 'application/json; charset=utf-8'};
+
+http.Response _json(Object body, [int code = 200]) => http.Response(jsonEncode(body), code, headers: _jsonHeaders);
+
+http.Response _sse(List<Map<String, Object?>> events) =>
+    http.Response([for (final e in events) 'data: ${jsonEncode(e)}\n\n', 'data: [DONE]\n\n'].join(), 200, headers: _sseHeaders);
+
+// ---- OpenAI Chat Completions 流 ----
+List<Map<String, Object?>> oaText(String t) => [
+  {
+    'choices': [
+      {
+        'delta': {'content': t},
+      },
+    ],
+  },
+  {
+    'choices': [
+      {'delta': {}, 'finish_reason': 'stop'},
+    ],
+  },
+];
+
+List<Map<String, Object?>> oaTool(String id, String name, Map<String, Object?> args) => [
+  {
+    'choices': [
+      {
+        'delta': {
+          'tool_calls': [
+            {
+              'index': 0,
+              'id': id,
+              'function': {'name': name, 'arguments': jsonEncode(args)},
+            },
+          ],
+        },
+      },
+    ],
+  },
+  {
+    'choices': [
+      {'delta': {}, 'finish_reason': 'tool_calls'},
+    ],
+  },
+];
+
+// ---- Anthropic Messages 流 ----
+List<Map<String, Object?>> anText(String t) => [
+  {'type': 'message_start', 'message': {}},
+  {
+    'type': 'content_block_start',
+    'index': 0,
+    'content_block': {'type': 'text', 'text': ''},
+  },
+  {
+    'type': 'content_block_delta',
+    'index': 0,
+    'delta': {'type': 'text_delta', 'text': t},
+  },
+  {'type': 'content_block_stop', 'index': 0},
+  {
+    'type': 'message_delta',
+    'delta': {'stop_reason': 'end_turn'},
+  },
+  {'type': 'message_stop'},
+];
+
+List<Map<String, Object?>> anTool(String id, String name, Map<String, Object?> input) => [
+  {'type': 'message_start', 'message': {}},
+  {
+    'type': 'content_block_start',
+    'index': 0,
+    'content_block': {'type': 'tool_use', 'id': id, 'name': name, 'input': {}},
+  },
+  {
+    'type': 'content_block_delta',
+    'index': 0,
+    'delta': {'type': 'input_json_delta', 'partial_json': jsonEncode(input)},
+  },
+  {'type': 'content_block_stop', 'index': 0},
+  {
+    'type': 'message_delta',
+    'delta': {'stop_reason': 'tool_use'},
+  },
+  {'type': 'message_stop'},
+];
+
+Map<String, Object?> _body(http.Request r) => (jsonDecode(r.body) as Map).cast<String, Object?>();
+
+List<String> _toolNames(http.Request r) => [
+  for (final t in (_body(r)['tools'] as List?) ?? const []) '${(t as Map)['name'] ?? (t['function'] as Map?)?['name']}',
+];
+
+/// 不真等待的重试策略（记录每次等待）。
+RetryPolicy fastPolicy(List<Duration> waits, {Duration firstByte = const Duration(seconds: 30)}) =>
+    RetryPolicy(sleep: (d) async => waits.add(d), random: Random(1), firstByteTimeout: firstByte);
+
+Channel _custom({String id = 'c1', String model = 'm1'}) => Channel(
+  id: id,
+  name: '中转',
+  provider: 'custom',
+  baseUrl: 'https://relay.example.com/v1',
+  models: [ChannelModel(id: model, name: model, source: 'manual')],
 );
 
-http.Response _ok(String content, {Map<String, Object?> extra = const {}}) =>
-    http.Response(
-      jsonEncode({
-        'choices': [
-          {
-            'message': {'content': content},
-          },
-        ],
-        ...extra,
-      }),
-      200,
-      headers: {'content-type': 'application/json; charset=utf-8'},
-    );
-
-LlmClient _client(
-  MockClient m, {
-  String kind = 'custom',
-  String model = 'm1',
-  WebMethod web = WebMethod.none,
-  Map<String, dynamic> extra = const {},
-  String base = 'https://x.test/v1',
-  String? reasoning,
-}) => LlmClient(
-  baseUrl: base,
-  apiKey: 'k',
-  model: model,
-  kind: kind,
-  webMethod: web,
-  webExtra: extra,
-  reasoning: reasoning,
-  client: m,
-);
+ResolvedSearchService _svc(String kind, {String key = 'k', String? baseUrl, String? id}) =>
+    ResolvedSearchService(id: id ?? kind, kind: kind, label: searchKindLabels[kind]!, key: key, baseUrl: baseUrl);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
 
-  group('AI 服务商与模型配置（照闪卡刷题）', () {
-    setUp(() => SharedPreferences.setMockInitialValues({}));
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    debugRetryPolicyOverride = null;
+  });
 
-    test('自定义服务商：任意地址、任意模型 ID、昵称、能看图、重启后还在', () async {
-      var s = await Settings.load();
-      final p = await s.addPreset(
-        ProviderPreset.of('custom'),
-        name: '公司中转',
-        baseUrl: 'https://relay.example.com/v1',
-      );
-      p.models.addAll(['my-model-x', 'qwen-vl-max']);
-      p.setModelName('my-model-x', '我的模型');
-      p.visionModels.add('my-model-x');
-      await s.upsertProvider(p);
-      await s.setChoice(
-        LlmUse.general,
-        ModelChoice(providerId: p.id, modelId: 'my-model-x'),
-      );
-      await s.setChoice(
-        LlmUse.web,
-        ModelChoice(providerId: p.id, modelId: 'my-model-x'),
-      );
-      await s.setWebConfig(
-        const WebConfig(
-          method: WebMethod.param,
-          mode: WebMode.deep,
-          extra: '{"enable_search": true}',
-        ),
-      );
-      await s.setReasoning(LlmUse.general, p.id, 'my-model-x', 'high');
-      await s.renameProvider(p.id, '公司接口');
-      await s.setKey(p.id, 'sk-test');
-
-      s = await Settings.load(); // 模拟重启
-      final q = s.providerById(p.id)!;
-      expect(q.name, '公司接口');
-      expect(q.baseUrl, 'https://relay.example.com/v1');
-      expect(q.models, containsAll(['my-model-x', 'qwen-vl-max']));
-      expect(q.labelOf('my-model-x'), '我的模型');
-      expect(q.canSee('my-model-x'), isTrue); // 手动标记
-      expect(q.canSee('qwen-vl-max'), isTrue); // 按名字猜
-      expect(q.canSee('plain-chat'), isFalse);
-      expect(s.choice(LlmUse.web).modelId, 'my-model-x');
-      final wc = s.webConfig;
-      expect(wc.method, WebMethod.param);
-      expect(wc.mode, WebMode.deep);
-      expect(wc.extraMap, {'enable_search': true});
-      final c = s.client(LlmUse.web)!;
-      expect(c.webMethod, WebMethod.param);
-      expect(c.webExtra, {'enable_search': true});
-      expect(s.modelCanSee(LlmUse.general), isTrue);
-
-      // 删除模型：正在用它的功能变成没选
-      await s.removeModel(p.id, 'my-model-x');
-      expect(s.providerById(p.id)!.models, ['qwen-vl-max']);
-      expect(s.providerById(p.id)!.visionModels, isEmpty);
-      expect(s.choice(LlmUse.web).empty, isTrue);
-      expect(s.client(LlmUse.web), isNull);
-    });
-
-    test('联网模型可以选任何服务商的任何模型；自动识别 / 手动指定', () async {
-      expect(autoWebMethod('deepseek', 'deepseek-flash'), WebMethod.deepseek);
-      expect(autoWebMethod('deepseek', 'deepseek-v4-pro'), WebMethod.none);
-      expect(autoWebMethod('xai', 'grok-4.7'), WebMethod.xai);
-      expect(autoWebMethod('qwen', 'qwen-plus'), WebMethod.qwen);
-      expect(autoWebMethod('kimi', 'kimi-k3'), WebMethod.kimi);
-      expect(autoWebMethod('zhipu', 'glm-4-air'), WebMethod.zhipu);
-      expect(autoWebMethod('openrouter', 'openai/gpt-5'), WebMethod.openrouter);
-      expect(autoWebMethod('custom', 'sonar'), WebMethod.none);
-      // 自定义服务商：auto 认不出来，要有提示；手动选「模型自带联网」就没问题
-      expect(
-        webProblem(const WebConfig(), kind: 'custom', model: 'sonar'),
-        contains('没有可自动识别'),
-      );
-      expect(
-        webProblem(
-          const WebConfig(method: WebMethod.builtin),
-          kind: 'custom',
-          model: 'sonar',
-        ),
-        isNull,
-      );
-      // DeepSeek 中转站：手动选 DeepSeek 联网工具，不受模型名限制
-      expect(
-        resolveWebMethod(
-          const WebConfig(method: WebMethod.deepseek),
-          kind: 'custom',
-          model: 'ds-relay-flash',
-        ),
-        WebMethod.deepseek,
-      );
-      expect(
-        webProblem(
-          const WebConfig(method: WebMethod.param, extra: '{bad'),
-          kind: 'custom',
-          model: 'x',
-        ),
-        contains('JSON'),
-      );
-      expect(
-        webProblem(
-          const WebConfig(method: WebMethod.none),
-          kind: 'custom',
-          model: 'x',
-        ),
-        isNull,
-      );
-    });
-
-    test('思考强度：默认能关就关，用户选了按选的', () async {
+  group('渠道与模型（Proma channel-manager / ChannelForm）', () {
+    test('首次使用：自动建一个未启用的 DeepSeek 渠道（预设模型）+ 默认搜索服务 DeepSeek → 博查 → Tavily', () async {
       final s = await Settings.load();
-      final p = s.providerById('deepseek')!;
-      final spec = Reasoning.of(p.kind, 'deepseek-flash')!;
-      expect(spec.levels.any((l) => l.id == 'none'), isTrue);
-      expect(s.reasoningFor(LlmUse.general, p, 'deepseek-flash'), 'none');
-      await s.setReasoning(LlmUse.general, p.id, 'deepseek-flash', 'high');
-      expect(s.reasoningFor(LlmUse.general, p, 'deepseek-flash'), 'high');
-      expect(
-        s.reasoningFor(LlmUse.vision, p, 'deepseek-flash'),
-        'none',
-      ); // 按功能分开存
-    });
-
-    test('调用次数：按天按用途计数，保留 14 天', () async {
-      final s = await Settings.load();
-      Clock.now = () => DateTime(2026, 12, 6, 9);
-      await s.bumpCall('web');
-      await s.bumpCall('general');
-      await s.bumpCall('general');
-      expect(s.callsOn('2026-12-06'), {'web': 1, 'general': 2});
-      expect(s.callsTotal('2026-12-06'), 3);
-      Clock.now = () => DateTime(2026, 12, 7, 9);
-      await s.bumpCall('vision');
-      expect(s.callsRecent(7), 4);
-      for (var i = 0; i < 20; i++) {
-        Clock.now = () => DateTime(2026, 12, 8).add(Duration(days: i));
-        await s.bumpCall('test');
-      }
-      expect(s.callsOn('2026-12-06'), isEmpty);
-      Clock.now = DateTime.now;
-    });
-
-    test('备份：服务商、模型昵称、联网设置带走，密钥默认不带', () async {
-      final s = await Settings.load();
-      final p = await s.addPreset(
-        ProviderPreset.of('custom'),
-        name: 'R',
-        baseUrl: 'https://r.test/v1',
-      );
-      p.models.add('zzz');
-      await s.upsertProvider(p);
-      await s.setKey(p.id, 'sk-secret');
-      await s.setWebConfig(const WebConfig(method: WebMethod.builtin));
-      final d = s.dump();
-      expect(jsonEncode(d), isNot(contains('sk-secret')));
-      expect(d['web_cfg'], isNotNull);
-      expect(jsonEncode(s.dump(withKeys: true)), contains('sk-secret'));
-      SharedPreferences.setMockInitialValues({});
+      final ds = s.channels.single;
+      expect(ds.provider, 'deepseek');
+      expect(ds.enabled, isFalse);
+      expect(ds.baseUrl, 'https://api.deepseek.com/anthropic');
+      expect(ds.models.map((m) => m.id), containsAll(['deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-flash', 'deepseek-v4-flash-vision-exp']));
+      expect(s.searchServices.map((x) => x.kind), ['deepseek', 'bocha', 'tavily']);
+      expect(s.searchServices.every((x) => x.enabled), isTrue);
+      // 渠道没启用 → 功能不可用，并说明原因
+      final why = <String>[];
+      expect(s.client(LlmUse.general, why: why), isNull);
+      expect(why.single, contains('未启用'));
+      // 启用但没填 Key
+      await s.upsertChannel(ds..enabled = true);
+      why.clear();
+      expect(s.client(LlmUse.general, why: why), isNull);
+      expect(why.single, contains('API Key'));
+      await s.setChannelKey(ds.id, 'sk-1');
+      expect(s.client(LlmUse.general)!.model, 'deepseek-v4-flash');
+      expect(s.modelCanSee(LlmUse.vision), isTrue);
+      // 重新加载：渠道、Key 都还在
       final s2 = await Settings.load();
-      await s2.restore(jsonDecode(jsonEncode(d)) as Map<String, dynamic>);
-      expect(s2.providerById(p.id)!.models, contains('zzz'));
-      expect(s2.webConfig.method, WebMethod.builtin);
+      expect(s2.channels.single.enabled, isTrue);
+      expect(s2.channelKey(ds.id), 'sk-1');
+      expect(s2.channels.length, 1); // 不会重复建 DeepSeek 渠道
+    });
+
+    test('拉取合并：手动模型保留；已有模型保留启用 / 思考声明 / 能看图；新模型默认未启用；消失的旧拉取模型丢弃', () {
+      final prev = [
+        ChannelModel(id: 'manual-x', name: '我的', source: 'manual'),
+        ChannelModel(id: 'a', name: 'A', enabled: true, source: 'fetched', vision: true),
+        ChannelModel(id: 'gone', name: 'Gone', enabled: true, source: 'fetched'),
+      ];
+      final fetched = [ChannelModel(id: 'a', name: 'A2', enabled: false), ChannelModel(id: 'b', name: 'B', enabled: true)];
+      final m = mergeFetchedModels(prev, fetched);
+      expect(m.map((x) => x.id), ['manual-x', 'a', 'b']);
+      expect(m[1].enabled, isTrue);
+      expect(m[1].vision, isTrue);
+      expect(m[2].enabled, isFalse);
+    });
+
+    test('手动添加：名称留空用 ID；重复 ID 不加', () {
+      final l = [ChannelModel(id: 'x', name: 'x')];
+      expect(manualModel(l, 'x', ''), isNull);
+      final m = manualModel(l, ' my-model ', '')!;
+      expect(m.id, 'my-model');
+      expect(m.name, 'my-model');
+      expect(m.enabled, isTrue);
+      expect(m.source, 'manual');
+    });
+
+    test('第三方地址判断与预览地址', () {
+      expect(isThirdPartyBaseUrl('deepseek', 'https://api.deepseek.com/anthropic'), isFalse);
+      expect(isThirdPartyBaseUrl('deepseek', 'https://relay.example.com/anthropic'), isTrue);
+      expect(buildPreviewUrl('https://api.deepseek.com/anthropic', 'deepseek'), 'https://api.deepseek.com/anthropic/v1/messages');
+      expect(buildPreviewUrl('https://relay.example.com/v1', 'custom'), 'https://relay.example.com/v1/chat/completions');
+    });
+
+    test('删除渠道：选了它的功能一起清空', () async {
+      final s = await Settings.load();
+      final c = _custom();
+      await s.upsertChannel(c);
+      await s.setChannelKey(c.id, 'k');
+      await s.setFeatureModel(LlmUse.general, ModelRef(c.id, 'm1'));
+      expect(s.client(LlmUse.general), isNotNull);
+      await s.removeChannel(c.id);
+      expect(s.featureModel(LlmUse.general), isNull);
+      expect(s.channelKey(c.id), '');
     });
   });
 
-  group('请求：各服务商的联网方式', () {
-    final msgs = [
-      {'role': 'user', 'content': 'hi'},
-    ];
-    final mock = MockClient((r) async => _ok('x'));
+  group('从 v0.1.1 迁移', () {
+    Map<String, Object> oldPrefs({required Map<String, Object?> web, String webMethod = 'auto'}) => {
+      'providers': jsonEncode([
+        {
+          'id': 'deepseek',
+          'kind': 'deepseek',
+          'name': 'DeepSeek',
+          'baseUrl': 'https://api.deepseek.com',
+          'models': ['deepseek-flash'],
+          'modelNames': {},
+          'visionModels': [],
+        },
+        {
+          'id': 'jiu',
+          'kind': 'custom',
+          'name': 'jiu联网',
+          'baseUrl': 'https://jiu.example.com/v1',
+          'models': ['deepseek-search', 'gpt-x'],
+          'modelNames': {'gpt-x': '我的 GPT'},
+          'visionModels': ['gpt-x'],
+        },
+        {
+          'id': 'grok',
+          'kind': 'xai',
+          'name': 'xAI',
+          'baseUrl': 'https://api.x.ai/v1',
+          'models': ['grok-4'],
+          'modelNames': {},
+          'visionModels': [],
+        },
+      ]),
+      'use_general': jsonEncode({'providerId': 'deepseek', 'modelId': 'deepseek-flash'}),
+      'use_vision': jsonEncode({'providerId': 'jiu', 'modelId': 'gpt-x'}),
+      'use_web': jsonEncode(web),
+      'web_cfg': jsonEncode({'method': webMethod}),
+      'llm_reasoning': jsonEncode({'general|deepseek|deepseek-flash': 'high', 'vision|jiu|gpt-x': 'none'}),
+      'ai_calls': jsonEncode({
+        '2026-12-06': {'web': 3},
+      }),
+    };
 
-    test('DeepSeek 联网工具；普通联网关思考', () {
-      final b = _client(
-        mock,
-        kind: 'deepseek',
-        model: 'deepseek-flash',
-        web: WebMethod.deepseek,
-      ).body(msgs, web: WebMode.normal, json: true);
-      expect((b['tools'] as List).map((t) => (t as Map)['type']), [
-        'deepseek_web_search',
-        'deepseek_read_url',
-      ]);
-      expect(b['thinking'], {'type': 'disabled'});
-      expect(
-        b.containsKey('response_format'),
-        isFalse,
-      ); // 联网工具不能和 json_object 一起
+    test('服务商 → 渠道（同 id、Key、模型名、能看图），功能模型与思考档位；jiu联网 → DeepSeek 搜索服务（中转站，Key 跟过去）', () async {
+      SharedPreferences.setMockInitialValues(oldPrefs(web: {'providerId': 'jiu', 'modelId': 'deepseek-search'}));
+      FlutterSecureStorage.setMockInitialValues({'key_deepseek': 'sk-ds', 'key_jiu': 'sk-jiu', 'key_grok': 'xai-k'});
+      final s = await Settings.load();
+      final ds = s.channelById('deepseek')!;
+      expect(ds.provider, 'deepseek');
+      expect(ds.baseUrl, 'https://api.deepseek.com/anthropic');
+      expect(s.channelKey('deepseek'), 'sk-ds');
+      final jiu = s.channelById('jiu')!;
+      expect(jiu.provider, 'custom');
+      expect(jiu.baseUrl, 'https://jiu.example.com/v1/chat/completions'); // Proma：自定义地址按原样请求
+      expect(jiu.model('gpt-x')!.name, '我的 GPT');
+      expect(jiu.model('gpt-x')!.vision, isTrue);
+      expect(s.channelKey('jiu'), 'sk-jiu');
+      expect(s.channelById('grok')!.provider, 'custom');
+      expect(s.channels.where((c) => c.provider == 'deepseek').length, 1); // 已有 DeepSeek，不再自动建
+      expect(s.choiceLabel(LlmUse.general), 'DeepSeek · deepseek-flash');
+      expect(s.featureThinking(LlmUse.general), 'high');
+      expect(s.featureThinking(LlmUse.vision), 'off');
+      // 搜索服务：迁移来的 DeepSeek 搜索排第一，地址规范成 {base}/v1，Key 用中转站自己的
+      final first = s.searchServices.first;
+      expect(first.kind, 'deepseek');
+      expect(first.name, 'jiu联网');
+      expect(first.baseUrl, 'https://jiu.example.com/v1');
+      expect(s.searchKey(first.id), 'sk-jiu');
+      expect(s.resolveSearchChain().first.label, 'jiu联网');
+      expect(s.recWeb, isTrue);
+      expect(s.migrationNotice, isNull);
+      expect(s.callsOn('2026-12-06'), {'web': 3}); // 调用计数保留
+      // 只迁移一次
+      await s.upsertChannel(jiu..name = '改名');
+      final s2 = await Settings.load();
+      expect(s2.channelById('jiu')!.name, '改名');
     });
-    test('通义 enable_search', () {
-      final b = _client(
-        mock,
-        kind: 'qwen',
-        model: 'qwen-plus',
-        web: WebMethod.qwen,
-      ).body(msgs, web: WebMode.normal);
-      expect(b['enable_search'], true);
-      expect((b['search_options'] as Map)['enable_source'], true);
+
+    test('官方 DeepSeek 的旧联网槽位 → 官方 DeepSeek 搜索（不单独存 Key，复用渠道 Key）', () async {
+      SharedPreferences.setMockInitialValues(oldPrefs(web: {'providerId': 'deepseek', 'modelId': 'deepseek-flash'}, webMethod: 'deepseek'));
+      FlutterSecureStorage.setMockInitialValues({'key_deepseek': 'sk-ds'});
+      final s = await Settings.load();
+      final first = s.searchServices.first;
+      expect(first.kind, 'deepseek');
+      expect(first.baseUrl, isNull);
+      expect(s.searchKey(first.id), '');
+      expect(s.resolveSearch(first)!.key, 'sk-ds');
     });
-    test('智谱 web_search 工具', () {
-      final b = _client(
-        mock,
-        kind: 'zhipu',
-        model: 'glm-4-air',
-        web: WebMethod.zhipu,
-      ).body(msgs, web: WebMode.normal);
-      final t = (b['tools'] as List).single as Map;
-      expect(t['type'], 'web_search');
-      expect((t['web_search'] as Map)['search_result'], true);
+
+    test('联网槽位指向非 DeepSeek（xAI）：丢弃并留一次提示', () async {
+      SharedPreferences.setMockInitialValues(oldPrefs(web: {'providerId': 'grok', 'modelId': 'grok-4'}));
+      FlutterSecureStorage.setMockInitialValues({'key_grok': 'xai-k'});
+      final s = await Settings.load();
+      expect(s.searchServices.map((x) => x.kind), ['deepseek', 'bocha', 'tavily']);
+      expect(s.migrationNotice, contains('xAI'));
+      await s.clearMigrationNotice();
+      expect((await Settings.load()).migrationNotice, isNull);
     });
-    test('OpenRouter 加 :online（不重复加）', () {
-      expect(
-        _client(
-          mock,
-          kind: 'openrouter',
-          model: 'openai/gpt-5',
-          web: WebMethod.openrouter,
-        ).body(msgs, web: WebMode.normal)['model'],
-        'openai/gpt-5:online',
-      );
-      expect(
-        _client(
-          mock,
-          kind: 'openrouter',
-          model: 'a/b:online',
-          web: WebMethod.openrouter,
-        ).body(msgs, web: WebMode.normal)['model'],
-        'a/b:online',
-      );
-    });
-    test('自定义参数合并进请求体；模型自带联网不加任何东西；不联网时都不加', () {
-      final p = _client(
-        mock,
-        web: WebMethod.param,
-        extra: {'enable_search': true, 'x': 1},
-      ).body(msgs, web: WebMode.normal);
-      expect(p['enable_search'], true);
-      expect(p['x'], 1);
-      final b = _client(
-        mock,
-        web: WebMethod.builtin,
-      ).body(msgs, web: WebMode.normal);
-      expect(b.keys.toSet(), {'model', 'messages', 'temperature', 'stream'});
-      final off = _client(
-        mock,
-        kind: 'qwen',
-        model: 'qwen-plus',
-        web: WebMethod.qwen,
-      ).body(msgs, web: WebMode.off, json: true);
-      expect(off.containsKey('enable_search'), isFalse);
-      expect(off['response_format'], {'type': 'json_object'});
-    });
-    test('max_tokens 写进请求', () {
-      expect(_client(mock).body(msgs, maxTokens: 123)['max_tokens'], 123);
-      expect(
-        _client(mock).body(
-          msgs,
-          maxTokens: 123,
-          maxKey: 'max_completion_tokens',
-        )['max_completion_tokens'],
-        123,
-      );
-      expect(_client(mock).body(msgs).containsKey('max_tokens'), isFalse);
-    });
-    test('思考档位按用户选的写进请求（没选就不加字段）', () {
-      expect(
-        _client(
-          mock,
-          kind: 'deepseek',
-          model: 'deepseek-flash',
-          reasoning: 'none',
-        ).body(msgs)['thinking'],
-        {'type': 'disabled'},
-      );
-      expect(
-        _client(mock, kind: 'custom').body(msgs).containsKey('thinking'),
-        isFalse,
-      );
+
+    test('备份：新格式带走渠道 / 搜索服务，Key 只在勾选时带；旧版备份恢复时走迁移', () async {
+      final s = await Settings.load();
+      final c = _custom();
+      await s.upsertChannel(c);
+      await s.setChannelKey(c.id, 'sk-secret');
+      await s.setSearchKey('bocha', 'bocha-secret');
+      expect(jsonEncode(s.dump()), isNot(contains('secret')));
+      final withKeys = jsonDecode(jsonEncode(s.dump(withKeys: true))) as Map<String, dynamic>;
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final s2 = await Settings.load();
+      await s2.restore(withKeys);
+      expect(s2.channelById('c1')!.name, '中转');
+      expect(s2.channelKey('c1'), 'sk-secret');
+      expect(s2.searchKey('bocha'), 'bocha-secret');
+
+      // v0.1.1 的备份
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      final s3 = await Settings.load();
+      final legacy = <String, dynamic>{
+        ...oldPrefs(web: {'providerId': 'jiu', 'modelId': 'deepseek-search'}),
+      };
+      legacy['_api_keys'] = {'jiu': 'sk-jiu'};
+      await s3.restore(legacy);
+      expect(s3.channelById('jiu'), isNotNull);
+      expect(s3.channelKey('jiu'), 'sk-jiu');
+      expect(s3.searchServices.first.name, 'jiu联网');
+      expect(s3.searchKey(s3.searchServices.first.id), 'sk-jiu');
     });
   });
 
-  group('不浪费额度：不自动重试', () {
-    final msgs = [
-      {'role': 'user', 'content': 'hi'},
-    ];
+  group('搜索服务链（Proma web-tools）', () {
+    test('DeepSeek 搜索：POST {base}/v1/tools/search，Bearer 自己的 Key', () async {
+      final seen = <http.Request>[];
+      final h = WebHttp(
+        MockClient((r) async {
+          seen.add(r);
+          return _json({
+            'results': [
+              {'title': 'T', 'url': 'https://a.example/1', 'snippet': 's'},
+            ],
+          });
+        }),
+      );
+      final r = await searchChain(h, [_svc('deepseek', key: 'sk-jiu', baseUrl: 'https://jiu.example.com')], 'q', 5);
+      expect(r.results.single.url, 'https://a.example/1');
+      expect(seen.single.url.toString(), 'https://jiu.example.com/v1/tools/search');
+      expect(seen.single.headers['Authorization'], 'Bearer sk-jiu');
+      expect(_body(seen.single)['query'], 'q');
+    });
 
-    test('服务端 500 / 429：只发一次', () async {
-      for (final code in [500, 429, 503]) {
-        var n = 0;
-        final m = MockClient((r) async {
-          n++;
-          return http.Response('{"error":{"message":"busy"}}', code);
-        });
-        await expectLater(_client(m).chat(msgs), throwsA(isA<LlmException>()));
+    test('DeepSeek Key 隔离：中转站不复用官方渠道 Key；官方地址留空 Key 时复用', () {
+      final relay = SearchServiceStored(id: 'd', kind: 'deepseek', baseUrl: 'https://jiu.example.com/v1');
+      expect(resolveService(relay, '', 'sk-official'), isNull);
+      expect(resolveService(relay, 'sk-jiu', 'sk-official')!.key, 'sk-jiu');
+      final official = SearchServiceStored(id: 'd', kind: 'deepseek');
+      expect(resolveService(official, '', 'sk-official')!.key, 'sk-official');
+      expect(resolveService(official, '', ''), isNull);
+    });
+
+    test('失败自动换下一个；没结果也换；全部失败汇总原因', () async {
+      final order = <String>[];
+      final h = WebHttp(
+        MockClient((r) async {
+          order.add(r.url.host);
+          if (r.url.host == 'api.bocha.cn') return _json({'error': 'bad key'}, 401);
+          if (r.url.host == 'api.tavily.com') return _json({'results': []});
+          return _json({
+            'results': [
+              {'title': 'D', 'url': 'https://d.example', 'snippet': 'x'},
+            ],
+          });
+        }),
+      );
+      final r = await searchChain(h, [_svc('bocha'), _svc('tavily'), _svc('deepseek')], 'q', 5);
+      expect(order, ['api.bocha.cn', 'api.tavily.com', 'api.deepseek.com']);
+      expect(r.service.kind, 'deepseek');
+
+      final bad = WebHttp(MockClient((r) async => _json({'error': 'x'}, 500)));
+      await expectLater(
+        searchChain(bad, [_svc('bocha'), _svc('tavily')], 'q', 5),
+        throwsA(isA<SearchChainError>().having((e) => e.message, 'message', allOf(contains('所有搜索服务都失败了（共 2 个）'), contains('博查搜索'), contains('Tavily')))),
+      );
+      await expectLater(searchChain(bad, const [], 'q', 5), throwsA(isA<WebToolError>().having((e) => e.code, 'code', 'not_configured')));
+    });
+
+    test('每个搜索请求计一次数', () async {
+      var n = 0;
+      final h = WebHttp(MockClient((r) async => _json({'error': 'x'}, 500)), onRequest: () => n++);
+      await expectLater(searchChain(h, [_svc('bocha'), _svc('tavily')], 'q', 5), throwsA(anything));
+      expect(n, 2);
+    });
+
+    test('WebFetch：不抓本机 / 局域网地址', () async {
+      final h = WebHttp(MockClient((r) async => http.Response('<html><title>x</title></html>', 200)));
+      await expectLater(fetchPage(h, 'http://192.168.1.2/', const []), throwsA(isA<WebToolError>()));
+      await expectLater(fetchPage(h, 'http://localhost:8080/', const []), throwsA(isA<WebToolError>()));
+    });
+  });
+
+  group('工具循环（Proma chat-service）', () {
+    test('OpenAI 协议：模型调 WebSearch → App 执行搜索链 → 带结果续接 → 最终回答；来源收集', () async {
+      final chat = <http.Request>[];
+      final client = MockClient((r) async {
+        if (r.url.host == 'api.bocha.cn') {
+          return _json({
+            'data': {
+              'webPages': {
+                'value': [
+                  {'name': '睡眠研究', 'url': 'https://sleep.example/a', 'snippet': '7 小时'},
+                ],
+              },
+            },
+          });
+        }
+        chat.add(r);
+        return chat.length == 1 ? _sse(oaTool('call_1', 'WebSearch', {'query': '睡眠 研究'})) : _sse(oaText('{"ok":true}'));
+      });
+      final out = await runChat(
+        client: client,
+        channel: _custom(),
+        apiKey: 'k',
+        modelId: 'm1',
+        systemMessage: 'SYS',
+        userMessage: 'U',
+        web: true,
+        webCtx: WebToolsContext([_svc('bocha')], const [], WebHttp(client)),
+        today: '2026-12-06',
+        policy: fastPolicy([]),
+      );
+      expect(chat.length, 2);
+      expect(chat.first.url.toString(), 'https://relay.example.com/v1/chat/completions');
+      expect(_toolNames(chat.first), ['WebSearch', 'WebFetch']);
+      expect(((_body(chat.first)['messages'] as List).first as Map)['content'], contains('<web_access>'));
+      final msgs = _body(chat[1])['messages'] as List;
+      final toolMsg = msgs.lastWhere((m) => (m as Map)['role'] == 'tool') as Map;
+      expect(toolMsg['tool_call_id'], 'call_1');
+      expect(toolMsg['content'], contains('https://sleep.example/a'));
+      expect(out.lastContent, '{"ok":true}');
+      expect(out.sources.single.url, 'https://sleep.example/a');
+      expect(out.rounds, 2);
+    });
+
+    test('Anthropic 协议：tool_use → tool_result 续接', () async {
+      final chat = <http.Request>[];
+      final client = MockClient((r) async {
+        if (r.url.host == 'api.tavily.com') {
+          return _json({
+            'results': [
+              {'title': 'T', 'url': 'https://t.example', 'content': 'c'},
+            ],
+          });
+        }
+        chat.add(r);
+        return chat.length == 1 ? _sse(anTool('tu_1', 'WebSearch', {'query': 'x'})) : _sse(anText('done'));
+      });
+      final ch = Channel(
+        id: 'a',
+        name: 'Kimi',
+        provider: 'kimi-api',
+        baseUrl: 'https://api.moonshot.cn/anthropic',
+        models: [ChannelModel(id: 'kimi-k3', name: 'Kimi K3')],
+      );
+      final out = await runChat(
+        client: client,
+        channel: ch,
+        apiKey: 'k',
+        modelId: 'kimi-k3',
+        userMessage: 'U',
+        web: true,
+        webCtx: WebToolsContext([_svc('tavily')], const [], WebHttp(client)),
+        policy: fastPolicy([]),
+      );
+      expect(chat.first.url.toString(), 'https://api.moonshot.cn/anthropic/v1/messages');
+      final msgs = _body(chat[1])['messages'] as List;
+      final last = msgs.last as Map;
+      expect(last['role'], 'user');
+      expect(((last['content'] as List).first as Map)['type'], 'tool_result');
+      expect(((last['content'] as List).first as Map)['tool_use_id'], 'tu_1');
+      expect(out.content, 'done');
+    });
+
+    test('达到轮数上限：最后再发一轮不带工具，让模型基于结果作答', () async {
+      final chat = <http.Request>[];
+      final client = MockClient((r) async {
+        if (r.url.host == 'api.tavily.com') return _json({'results': []});
+        chat.add(r);
+        return _body(r)['tools'] == null ? _sse(oaText('final')) : _sse(oaTool('c${chat.length}', 'WebSearch', {'query': 'x'}));
+      });
+      final out = await runChat(
+        client: client,
+        channel: _custom(),
+        apiKey: 'k',
+        modelId: 'm1',
+        userMessage: 'U',
+        web: true,
+        webCtx: WebToolsContext([_svc('tavily')], const [], WebHttp(client)),
+        maxRounds: 3,
+        policy: fastPolicy([]),
+      );
+      expect(chat.length, 4);
+      expect(_body(chat.last)['tools'], isNull);
+      expect(out.lastContent, 'final');
+      expect(maxToolRounds, 999);
+    });
+
+    test('没有搜索服务：WebSearch 返回「尚未配置」，WebFetch 仍可用', () async {
+      final chat = <http.Request>[];
+      final client = MockClient((r) async {
+        chat.add(r);
+        return chat.length == 1 ? _sse(oaTool('c1', 'WebSearch', {'query': 'x'})) : _sse(oaText('ok'));
+      });
+      final out = await runChat(
+        client: client,
+        channel: _custom(),
+        apiKey: 'k',
+        modelId: 'm1',
+        userMessage: 'U',
+        web: true,
+        webCtx: WebToolsContext(const [], const [], WebHttp(client)),
+        policy: fastPolicy([]),
+      );
+      final r = out.activities.where((a) => a.type == 'result').single;
+      expect(r.isError, isTrue);
+      expect(r.result, contains('尚未配置可用的搜索服务'));
+    });
+
+    test('官方 DeepSeek：用自带联网（服务端工具）；400 时降级为客户端 WebSearch / WebFetch', () async {
+      final chat = <http.Request>[];
+      final client = MockClient((r) async {
+        chat.add(r);
+        if (chat.length == 1) {
+          return _json({
+            'error': {'message': 'unknown tool type'},
+          }, 400);
+        }
+        return _sse(anText('ok'));
+      });
+      final ch = Channel(id: 'd', name: 'DeepSeek', provider: 'deepseek', baseUrl: 'https://api.deepseek.com/anthropic', models: deepseekPresetModels());
+      final out = await runChat(
+        client: client,
+        channel: ch,
+        apiKey: 'k',
+        modelId: 'deepseek-v4-flash',
+        userMessage: 'U',
+        web: true,
+        webCtx: WebToolsContext(const [], const [], WebHttp(client)),
+        policy: fastPolicy([]),
+      );
+      expect(chat.length, 2); // 400 不重试，直接降级
+      final firstTools = (_body(chat.first)['tools'] as List).map((t) => (t as Map)['type']).toList();
+      expect(firstTools, ['deepseek_web_search', 'deepseek_read_url']);
+      expect(_toolNames(chat[1]), ['WebSearch', 'WebFetch']);
+      expect(out.native, 'deepseek');
+    });
+
+    test('不联网时不挂工具', () async {
+      late http.Request seen;
+      final client = MockClient((r) async {
+        seen = r;
+        return _sse(oaText('x'));
+      });
+      await runChat(client: client, channel: _custom(), apiKey: 'k', modelId: 'm1', userMessage: 'U', maxTokens: 1200, policy: fastPolicy([]));
+      expect(_body(seen)['tools'], isNull);
+      expect(_body(seen)['max_tokens'], 1200);
+    });
+  });
+
+  group('重试（Proma sse-reader）', () {
+    Future<(int, List<Duration>, Object?)> run(Future<http.Response> Function(int n) h, {Duration firstByte = const Duration(seconds: 30)}) async {
+      var n = 0;
+      final waits = <Duration>[];
+      Object? err;
+      try {
+        await runChat(
+          client: MockClient((r) async => h(++n)),
+          channel: _custom(),
+          apiKey: 'k',
+          modelId: 'm1',
+          userMessage: 'U',
+          policy: fastPolicy(waits, firstByte: firstByte),
+        );
+      } catch (e) {
+        err = e;
+      }
+      return (n, waits, err);
+    }
+
+    test('退避 1/2/4/8 秒 ±20%，单次 ≤8 秒，总等待 ≤30 秒', () {
+      final p = RetryPolicy(random: Random(7));
+      for (var a = 1; a <= 6; a++) {
+        final d = p.delayMs(a, 0);
+        final base = min(1000 * pow(2, a - 1).toInt(), 8000);
+        expect(d, inInclusiveRange((base * 0.8).floor(), (base * 1.2).ceil()));
+      }
+      expect(p.delayMs(4, 29500), lessThanOrEqualTo(500));
+      expect(p.delayMs(4, 30000), 0);
+    });
+
+    test('503 / 429 / 408 / 网络错误：最多 5 次尝试（4 次重试）', () async {
+      for (final code in [503, 429, 408, 500, 425]) {
+        final (n, waits, err) = await run((_) async => _json({'error': 'busy'}, code));
+        expect(n, 5, reason: '$code');
+        expect(waits.length, 4);
+        expect(waits.fold<int>(0, (a, b) => a + b.inMilliseconds), lessThanOrEqualTo(30000));
+        expect(err, isA<LlmException>());
+      }
+      final (n, _, err) = await run((_) async => throw http.ClientException('Failed host lookup'));
+      expect(n, 5);
+      expect((err as LlmException).noConnection, isTrue);
+    });
+
+    test('第二次成功就停', () async {
+      final (n, waits, err) = await run((i) async => i == 1 ? _json({}, 502) : _sse(oaText('ok')));
+      expect(n, 2);
+      expect(waits.length, 1);
+      expect(err, isNull);
+    });
+
+    test('400 / 401 / 403：不重试', () async {
+      for (final code in [400, 401, 403, 404]) {
+        final (n, _, err) = await run(
+          (_) async => _json({
+            'error': {'message': 'no'},
+          }, code),
+        );
         expect(n, 1, reason: '$code');
+        expect(err, isA<LlmException>());
       }
     });
-    test('空内容 / 非 JSON：只发一次', () async {
+
+    test('已经收到内容后断流：不重试', () async {
       var n = 0;
-      final m = MockClient((r) async {
+      final client = MockClient.streaming((req, body) async {
         n++;
-        return _ok('   ');
-      });
-      await expectLater(_client(m).chat(msgs), throwsA(isA<LlmException>()));
-      expect(n, 1);
-      n = 0;
-      final m2 = MockClient((r) async {
-        n++;
-        return _ok('这不是 JSON');
+        final c = StreamController<List<int>>();
+        c.add(utf8.encode('data: ${jsonEncode(oaText('半句').first)}\n\n'));
+        scheduleMicrotask(() {
+          c.addError(http.ClientException('Connection closed while receiving data'));
+          c.close();
+        });
+        return http.StreamedResponse(c.stream, 200, headers: _sseHeaders);
       });
       await expectLater(
-        _client(m2).chatJson(msgs),
+        runChat(client: client, channel: _custom(), apiKey: 'k', modelId: 'm1', userMessage: 'U', policy: fastPolicy([])),
         throwsA(isA<LlmException>()),
       );
       expect(n, 1);
     });
-    test('网络错误、超时：只发一次', () async {
+
+    test('流里的 error 事件（ProviderStreamError）：不重试', () async {
       var n = 0;
-      final m = MockClient((r) async {
+      final ch = Channel(
+        id: 'a',
+        name: 'A',
+        provider: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        models: [ChannelModel(id: 'claude-x', name: 'c')],
+      );
+      final client = MockClient((r) async {
         n++;
-        throw http.ClientException('Connection refused');
+        return _sse([
+          {
+            'type': 'error',
+            'error': {'type': 'overloaded_error', 'message': 'Overloaded'},
+          },
+        ]);
       });
-      await expectLater(_client(m).chat(msgs), throwsA(isA<LlmException>()));
+      await expectLater(
+        runChat(client: client, channel: ch, apiKey: 'k', modelId: 'claude-x', userMessage: 'U', policy: fastPolicy([])),
+        throwsA(isA<LlmException>().having((e) => e.kind, 'kind', 'stream')),
+      );
       expect(n, 1);
     });
-    test('400 说要 max_completion_tokens：换参数名再发一次（400 不计费）', () async {
-      final seen = <Map>[];
-      final m = MockClient((r) async {
-        final b = jsonDecode(r.body) as Map;
-        seen.add(b);
-        if (b.containsKey('max_tokens')) {
-          return http.Response(
-            '{"error":{"message":"Use max_completion_tokens instead"}}',
-            400,
-          );
-        }
-        return _ok('ok');
-      });
-      final r = await _client(m).chat(msgs, maxTokens: 50);
-      expect(r.content, 'ok');
-      expect(seen.length, 2);
-      expect(seen.last['max_completion_tokens'], 50);
+
+    test('首字节超时：重试', () async {
+      final (n, waits, err) = await run((i) async {
+        if (i < 3) await Future.delayed(const Duration(milliseconds: 200));
+        return _sse(oaText('ok'));
+      }, firstByte: const Duration(milliseconds: 50));
+      expect(n, 3);
+      expect(waits.length, 2);
+      expect(err, isNull);
     });
-    test('接口不认 response_format：去掉再发一次', () async {
-      var n = 0;
-      final m = MockClient((r) async {
-        n++;
-        if (r.body.contains('response_format')) {
-          return http.Response(
-            '{"error":{"message":"response_format unsupported"}}',
-            400,
-          );
-        }
-        return _ok('{"a":1}');
-      });
-      expect(await _client(m).chatJson(msgs), {'a': 1});
-      expect(n, 2);
-    });
-    test('每发一次请求计一次数', () async {
+
+    test('每次 HTTP 尝试都计数', () async {
       var counted = 0;
-      final m = MockClient((r) async => _ok('hi'));
-      final c = LlmClient(
-        baseUrl: 'https://x.test/v1',
-        apiKey: 'k',
-        model: 'm',
-        client: m,
-        onRequest: () => counted++,
-      );
-      await c.chat(msgs);
-      await c.chat(msgs);
-      expect(counted, 2);
-    });
-  });
-
-  group('联网：来源解析与特殊接口', () {
-    test('各家来源格式', () {
-      final src = parseWebSources(
-        {
-          'citations': [
-            'https://a.com/1',
-            {'url': 'https://b.com', 'title': 'B'},
-          ],
-          'search_results': [
-            {'url': 'https://c.com', 'title': 'C'},
-          ],
-          'search_info': {
-            'search_results': [
-              {'url': 'https://d.com', 'title': 'D'},
-            ],
-          },
-          'web_search': [
-            {'link': 'https://e.com', 'title': 'E'},
-          ],
-        },
-        {
-          'annotations': [
-            {
-              'type': 'url_citation',
-              'url_citation': {'url': 'https://f.com', 'title': 'F'},
-            },
-          ],
-          'server_tool_calls': [
-            {
-              'calls': [
-                {
-                  'sources': [
-                    {'url': 'https://g.com', 'title': 'G'},
-                    {'url': 'https://a.com/1'},
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      );
-      expect(
-        src.map((x) => x.url),
-        containsAll([
-          'https://a.com/1',
-          'https://b.com',
-          'https://c.com',
-          'https://d.com',
-          'https://e.com',
-          'https://f.com',
-          'https://g.com',
-        ]),
-      );
-      expect(src.where((x) => x.url == 'https://a.com/1').length, 1);
-    });
-
-    test('xAI 走 /responses + web_search 工具，解析 url_citation', () async {
-      Map? sent;
-      Uri? url;
-      final m = MockClient((r) async {
-        url = r.url;
-        sent = jsonDecode(r.body) as Map;
-        return _json({
-          'output': [
-            {'type': 'web_search_call'},
-            {
-              'type': 'message',
-              'content': [
-                {
-                  'type': 'output_text',
-                  'text': '答案',
-                  'annotations': [
-                    {
-                      'type': 'url_citation',
-                      'url': 'https://x.ai/n',
-                      'title': 'N',
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        });
-      });
-      final r =
-          await _client(
-            m,
-            kind: 'xai',
-            model: 'grok-4.7',
-            web: WebMethod.xai,
-            base: 'https://api.x.ai/v1',
-          ).chat(
-            [
-              {'role': 'system', 'content': 's'},
-              {'role': 'user', 'content': 'q'},
-            ],
-            web: WebMode.normal,
-            maxTokens: 500,
-          );
-      expect(url.toString(), 'https://api.x.ai/v1/responses');
-      expect((sent!['tools'] as List).single, {'type': 'web_search'});
-      expect(sent!['max_output_tokens'], 500);
-      expect(r.content, '答案');
-      expect(r.sources.single.url, 'https://x.ai/n');
-    });
-
-    test('Kimi：取工具声明 → 对话 → 执行搜索 → 回传 → 回答（对话请求 2 次，不超过 3 轮）', () async {
-      final chats = <Map>[];
-      var fibers = 0;
-      final m = MockClient((r) async {
-        final path = r.url.path;
-        if (path.endsWith('/formulas/moonshot/web-search:latest/tools')) {
-          return http.Response(
-            jsonEncode({
-              'tools': [
-                {
-                  'type': 'function',
-                  'function': {'name': 'web_search', 'parameters': {}},
-                },
-              ],
-            }),
-            200,
-          );
-        }
-        if (path.endsWith('/fibers')) {
-          fibers++;
-          return _json({
-            'context': {'output': '搜索结果'},
-          });
-        }
-        final b = jsonDecode(r.body) as Map;
-        chats.add(b);
-        if (chats.length == 1) {
-          return http.Response(
-            jsonEncode({
-              'choices': [
-                {
-                  'message': {
-                    'content': '',
-                    'tool_calls': [
-                      {
-                        'id': 't1',
-                        'type': 'function',
-                        'function': {
-                          'name': 'web_search',
-                          'arguments': '{"query":"q"}',
-                        },
-                      },
-                    ],
-                  },
-                },
-              ],
-            }),
-            200,
-          );
-        }
-        return _ok('最终回答');
-      });
-      final r =
-          await _client(
-            m,
-            kind: 'kimi',
-            model: 'kimi-k3',
-            web: WebMethod.kimi,
-            base: 'https://api.moonshot.cn/v1',
-          ).chat([
-            {'role': 'user', 'content': 'q'},
-          ], web: WebMode.normal);
-      expect(r.content, '最终回答');
-      expect(chats.length, 2);
-      expect(fibers, 1);
-      expect(
-        (chats.last['messages'] as List).last,
-        containsPair('role', 'tool'),
-      );
-    });
-
-    test('Kimi 一直要搜：最多 3 轮就强制回答', () async {
-      var chats = 0;
-      final m = MockClient((r) async {
-        final path = r.url.path;
-        if (path.endsWith('/tools')) {
-          return http.Response(jsonEncode({'tools': []}), 200);
-        }
-        if (path.endsWith('/fibers')) {
-          return http.Response(
-            jsonEncode({
-              'context': {'output': 'r'},
-            }),
-            200,
-          );
-        }
-        chats++;
-        final b = jsonDecode(r.body) as Map;
-        if (b.containsKey('tools')) {
-          return http.Response(
-            jsonEncode({
-              'choices': [
-                {
-                  'message': {
-                    'content': '',
-                    'tool_calls': [
-                      {
-                        'id': 't$chats',
-                        'type': 'function',
-                        'function': {'name': 'web_search', 'arguments': '{}'},
-                      },
-                    ],
-                  },
-                },
-              ],
-            }),
-            200,
-          );
-        }
-        return _ok('被迫回答');
-      });
-      final r = await _client(m, kind: 'kimi', web: WebMethod.kimi).chat([
-        {'role': 'user', 'content': 'q'},
-      ], web: WebMode.normal);
-      expect(r.content, '被迫回答');
-      expect(chats, 3);
+      try {
+        await runChat(
+          client: MockClient((r) async => _json({}, 503)),
+          channel: _custom(),
+          apiKey: 'k',
+          modelId: 'm1',
+          userMessage: 'U',
+          onRequest: () => counted++,
+          policy: fastPolicy([]),
+        );
+      } catch (_) {}
+      expect(counted, 5);
     });
   });
 
@@ -661,29 +718,27 @@ void main() {
         '{"perks":[{"name":"测试词条","icon":"⭐","goal":"g","reason":"r","items":[{"type":"check","title":"做了"},{"type":"timer","title":"练","target_op":"gte","target":10}]}]}';
 
     setUp(() async {
-      SharedPreferences.setMockInitialValues({});
       Clock.now = () => DateTime(2026, 12, 8, 9, 0);
       Clock.dayStartHour = 0;
       final s = await Settings.load();
-      await s.setKey('deepseek', 'sk-test');
-      await s.setChoice(LlmUse.web, const ModelChoice()); // 不联网：整理一次请求
+      final c = _custom();
+      await s.upsertChannel(c);
+      await s.setChannelKey(c.id, 'sk-test');
+      await s.setFeatureModel(LlmUse.general, ModelRef(c.id, 'm1'));
+      s.recWeb = false; // 不联网：一次请求
       await databaseFactoryFfi.deleteDatabase(inMemoryDatabasePath);
-      repo = Repo(
-        await Db.open(path: inMemoryDatabasePath, factory: databaseFactoryFfi),
-        s,
-      );
+      repo = Repo(await Db.open(path: inMemoryDatabasePath, factory: databaseFactoryFfi), s);
       await repo.init();
       requests = 0;
+      debugRetryPolicyOverride = () => fastPolicy([]);
     });
     tearDown(() async {
       Clock.now = DateTime.now;
+      debugRetryPolicyOverride = null;
       await repo.db.db.close();
     });
 
-    Future<T> withMock<T>(
-      Future<http.Response> Function(http.Request) h,
-      Future<T> Function() body,
-    ) => http.runWithClient(
+    Future<T> withMock<T>(Future<http.Response> Function(http.Request) h, Future<T> Function() body) => http.runWithClient(
       body,
       () => MockClient((r) async {
         requests++;
@@ -691,100 +746,79 @@ void main() {
       }),
     );
 
-    test('前台和后台同时触发：只发一次', () async {
-      final res = await withMock(
-        (r) async {
-          await Future.delayed(const Duration(milliseconds: 50));
-          return _ok(recJson);
-        },
-        () => Future.wait([
-          maybeDailyRecs(repo),
-          maybeDailyRecs(repo),
-          maybeDailyRecs(repo),
-        ]),
-      );
+    test('前台和后台同时触发：只跑一次', () async {
+      final res = await withMock((r) async {
+        await Future.delayed(const Duration(milliseconds: 50));
+        return _sse(oaText(recJson));
+      }, () => Future.wait([maybeDailyRecs(repo), maybeDailyRecs(repo), maybeDailyRecs(repo)]));
       expect(res.where((x) => x).length, 1);
       expect(requests, 1);
       expect((await repo.db.recs()).length, 1);
-      // 之后再触发（比如 15 分钟后的后台任务、打开词条库）：不再请求
-      await withMock((r) async => _ok(recJson), () => maybeDailyRecs(repo));
+      await withMock((r) async => _sse(oaText(recJson)), () => maybeDailyRecs(repo));
       expect(requests, 1);
+      expect(repo.settings.callsOn('2026-12-08'), {'general': 1});
     });
 
-    test('失败（密钥无效）：当天不再自动重试', () async {
+    test('失败（密钥无效）：不重试，当天不再自动跑', () async {
       await withMock(
-        (r) async => http.Response('{"error":{"message":"bad key"}}', 401),
+        (r) async => _json({
+          'error': {'message': 'bad key'},
+        }, 401),
         () => maybeDailyRecs(repo),
       );
       expect(requests, 1);
-      await withMock((r) async => _ok(recJson), () => maybeDailyRecs(repo));
+      await withMock((r) async => _sse(oaText(recJson)), () => maybeDailyRecs(repo));
       expect(requests, 1);
       expect(repo.settings.lastRecStatus, startsWith('失败'));
-      // 用户手动点「立即刷新」可以再来一次
-      await withMock(
-        (r) async => _ok(recJson),
-        () => maybeDailyRecs(repo, force: true),
-      );
+      await withMock((r) async => _sse(oaText(recJson)), () => maybeDailyRecs(repo, force: true));
       expect(requests, 2);
     });
 
-    test('没连上网：当天最多再自动试一次', () async {
-      Future<http.Response> down(http.Request r) async =>
-          throw http.ClientException('Failed host lookup');
+    test('没连上网：每次运行按 Proma 规则最多 5 次尝试；当天最多再自动跑一次', () async {
+      Future<http.Response> down(http.Request r) async => throw http.ClientException('Failed host lookup');
       await withMock(down, () => maybeDailyRecs(repo));
-      expect(requests, 1);
+      expect(requests, 5);
+      expect(repo.settings.lastRecStatus, contains('稍后自动再试'));
       await withMock(down, () => maybeDailyRecs(repo));
-      expect(requests, 2);
+      expect(requests, 10);
       await withMock(down, () => maybeDailyRecs(repo));
-      expect(requests, 2);
+      expect(requests, 10);
     });
 
-    test('时间没到 / 关闭 / 没有密钥：一次请求都不发', () async {
+    test('时间没到 / 关闭 / 没有 Key：一次请求都不发', () async {
       Clock.now = () => DateTime(2026, 12, 8, 6, 30);
-      await withMock((r) async => _ok(recJson), () => maybeDailyRecs(repo));
+      await withMock((r) async => _sse(oaText(recJson)), () => maybeDailyRecs(repo));
       Clock.now = () => DateTime(2026, 12, 8, 9, 0);
       repo.settings.recEnabled = false;
-      await withMock((r) async => _ok(recJson), () => maybeDailyRecs(repo));
+      await withMock((r) async => _sse(oaText(recJson)), () => maybeDailyRecs(repo));
       repo.settings.recEnabled = true;
-      await repo.settings.setKey('deepseek', '');
-      await withMock((r) async => _ok(recJson), () => maybeDailyRecs(repo));
+      await repo.settings.setChannelKey('c1', '');
+      await withMock((r) async => _sse(oaText(recJson)), () => maybeDailyRecs(repo));
       expect(requests, 0);
     });
 
-    test('联网模型和整理模型相同：搜索 + 整理合成一次请求；不同：两次', () async {
-      final s = repo.settings;
-      await s.setChoice(
-        LlmUse.web,
-        const ModelChoice(providerId: 'deepseek', modelId: 'deepseek-flash'),
-      );
-      await s.setChoice(
-        LlmUse.general,
-        const ModelChoice(providerId: 'deepseek', modelId: 'deepseek-flash'),
-      );
-      Map? body;
+    test('联网推荐：一次对话里模型自己搜索；来源写进推荐卡片；搜索也计数', () async {
+      repo.settings.recWeb = true;
+      await repo.settings.saveSearchServices([SearchServiceStored(id: 'tavily', kind: 'tavily')]);
+      await repo.settings.setSearchKey('tavily', 'tv');
+      var chatN = 0;
       await withMock((r) async {
-        body = jsonDecode(r.body) as Map;
-        return _ok(recJson);
-      }, () => maybeDailyRecs(repo, force: true));
-      expect(requests, 1);
-      expect((body!['tools'] as List).length, 2); // 带了联网工具
-      expect(s.callsOn('2026-12-08'), {'web': 1});
-
-      // 换成两个不同的模型
-      final p = s.providerById('deepseek')!;
-      p.models.add('deepseek-v4-pro');
-      await s.upsertProvider(p);
-      await s.setChoice(
-        LlmUse.general,
-        const ModelChoice(providerId: 'deepseek', modelId: 'deepseek-v4-pro'),
-      );
-      requests = 0;
-      var n = 0;
-      await withMock((r) async {
-        n++;
-        return n == 1 ? _ok('要点：……') : _ok(recJson.replaceAll('测试词条', '另一个'));
-      }, () => maybeDailyRecs(repo, force: true));
-      expect(requests, 2);
+        if (r.url.host == 'api.tavily.com') {
+          return _json({
+            'results': [
+              {'title': '专注研究', 'url': 'https://focus.example', 'content': 'c'},
+            ],
+          });
+        }
+        chatN++;
+        return chatN == 1 ? _sse(oaTool('c1', 'WebSearch', {'query': '专注'})) : _sse(oaText('好的：\n```json\n$recJson\n```'));
+      }, () => maybeDailyRecs(repo));
+      final recs = await repo.db.recs();
+      expect(recs.single.web, isTrue);
+      expect(recs.single.spec['sources'], [
+        {'title': '专注研究', 'url': 'https://focus.example'},
+      ]);
+      expect(repo.settings.callsOn('2026-12-08'), {'general': 2, 'search': 1});
     });
   });
 }

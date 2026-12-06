@@ -3,10 +3,16 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:http/http.dart' as http;
+
 import '../core/models.dart' show newId;
 import '../core/time.dart';
-import 'llm.dart';
-import 'providers.dart';
+import 'ai/channels.dart';
+import 'ai/chat_runner.dart' show WebToolsContext;
+import 'ai/migrate_v011.dart';
+import 'ai/search/search.dart';
+
+export 'ai/migrate_v011.dart' show ModelRef;
 
 /// 设置：普通项存 SharedPreferences，API 密钥存系统安全存储。
 class Settings {
@@ -15,261 +21,333 @@ class Settings {
   Settings(this.prefs, this.secure);
 
   static Future<Settings> load() async {
-    final s = Settings(
-      await SharedPreferences.getInstance(),
-      const FlutterSecureStorage(),
-    );
+    final s = Settings(await SharedPreferences.getInstance(), const FlutterSecureStorage());
     await s._init();
     return s;
   }
 
-  final Map<String, String> _keys = {};
+  /// 渠道 API Key（安全存储 `channel_key_<id>`）与搜索服务 Key（`search_key_<id>`）的内存缓存。
+  final Map<String, String> _channelKeys = {};
+  final Map<String, String> _searchKeys = {};
+
+  Future<String> _readSecure(String k) async {
+    try {
+      return await secure.read(key: k) ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> _writeSecure(String k, String v) async {
+    try {
+      if (v.isEmpty) {
+        await secure.delete(key: k);
+      } else {
+        await secure.write(key: k, value: v);
+      }
+    } catch (_) {}
+  }
 
   Future<void> _init() async {
-    if (!prefs.containsKey('providers')) {
-      // 默认添加 DeepSeek（还没有密钥），三个用途都先指向 deepseek-flash
-      final p = LlmProvider(
-        id: 'deepseek',
-        kind: 'deepseek',
-        name: 'DeepSeek',
-        baseUrl: 'https://api.deepseek.com',
-        models: [...ProviderPreset.of('deepseek').defaultModels],
-      );
-      await saveProviders([p]);
-      for (final u in LlmUse.values) {
-        await setChoice(
-          u,
-          const ModelChoice(providerId: 'deepseek', modelId: 'deepseek-flash'),
-        );
+    if (!prefs.containsKey('channels')) {
+      if (prefs.containsKey('providers')) {
+        await _migrateLegacy();
+      } else {
+        await _saveChannelsConfig([], {});
+        await saveSearchServices(defaultSearchServices());
       }
     }
-    for (final p in providers) {
-      try {
-        _keys[p.id] = await secure.read(key: 'key_${p.id}') ?? '';
-      } catch (_) {
-        _keys[p.id] = '';
-      }
+    await _ensureChannelDefaults();
+    for (final c in channels) {
+      _channelKeys[c.id] = await _readSecure('channel_key_${c.id}');
+    }
+    for (final s in searchServices) {
+      _searchKeys[s.id] = await _readSecure('search_key_${s.id}');
     }
     Clock.dayStartHour = dayStartHour;
   }
 
-  // ---------- 服务商与模型 ----------
+  /// 首次使用：没有 DeepSeek 渠道时自动建一个（Proma listChannels 的做法：预设模型、未启用、没有 Key）；
+  /// 并执行尚未应用的一次性模型候选更新。
+  Future<void> _ensureChannelDefaults() async {
+    final cfg = _channelsConfig();
+    final list = cfg.$1;
+    final applied = cfg.$2;
+    var changed = false;
+    final hasDeepSeek = list.any((c) => c.provider == 'deepseek' || c.baseUrl.contains('api.deepseek.com'));
+    if (!hasDeepSeek) {
+      final ch = Channel(
+        id: newId(),
+        name: 'DeepSeek',
+        provider: 'deepseek',
+        baseUrl: providerDefaultUrls['deepseek']!,
+        models: providerChangePresetModels('deepseek'),
+        enabled: false,
+      );
+      list.add(ch);
+      changed = true;
+      if (featureModel(LlmUse.general) == null) await setFeatureModel(LlmUse.general, ModelRef(ch.id, 'deepseek-v4-flash'));
+      if (featureModel(LlmUse.vision) == null) await setFeatureModel(LlmUse.vision, ModelRef(ch.id, 'deepseek-v4-flash-vision-exp'));
+    }
+    if (applyPresetModelCandidateUpdates(list, applied)) changed = true;
+    if (changed) await _saveChannelsConfig(list, applied);
+    if (!prefs.containsKey('search_services')) await saveSearchServices(defaultSearchServices());
+  }
 
-  List<LlmProvider> get providers {
+  /// v0.1.1 → v0.1.2：服务商 → 渠道，三个用途 → 整理 / 识图两个功能模型，旧联网槽位 → DeepSeek 搜索服务（能转的话）。
+  Future<void> _migrateLegacy() async {
+    final oldKeys = <String, String>{};
+    try {
+      for (final x in jsonDecode(prefs.getString('providers') ?? '[]') as List) {
+        final id = '${(x as Map)['id']}';
+        oldKeys[id] = await _readSecure('key_$id');
+      }
+    } catch (_) {}
+    final r = migrateV011(
+      providersJson: prefs.getString('providers'),
+      oldKeys: oldKeys,
+      useGeneral: prefs.getString('use_general'),
+      useVision: prefs.getString('use_vision'),
+      useWeb: prefs.getString('use_web'),
+      webCfg: prefs.getString('web_cfg'),
+      reasoningJson: prefs.getString('llm_reasoning'),
+      services: defaultSearchServices(),
+    );
+    for (final e in r.channelKeys.entries) {
+      await _writeSecure('channel_key_${e.key}', e.value);
+    }
+    for (final e in r.searchKeys.entries) {
+      await _writeSecure('search_key_${e.key}', e.value);
+    }
+    await _saveChannelsConfig(r.channels, {});
+    await saveSearchServices(r.services);
+    for (final e in r.features.entries) {
+      await prefs.setString('feature_${e.key}', jsonEncode(e.value.toJson()));
+    }
+    if (r.thinking.isNotEmpty) await prefs.setString('feature_thinking', jsonEncode(r.thinking));
+    await prefs.setBool('rec_web', r.recWeb);
+    if (r.notice != null) await prefs.setString('migration_notice', r.notice!);
+    // 旧字段保留不删（和 Proma 迁移一样），方便回退；旧 Key 也保留在原位置
+  }
+
+  // ---------- 渠道 ----------
+
+  (List<Channel>, Set<String>) _channelsConfig() {
+    try {
+      final j = jsonDecode(prefs.getString('channels') ?? '{}');
+      final m = j is Map ? j : const {};
+      return (
+        [
+          for (final c in (m['channels'] as List?) ?? const [])
+            if (c is Map) Channel.fromJson(c),
+        ],
+        {for (final x in (m['appliedPresetModelUpdates'] as List?) ?? const []) '$x'},
+      );
+    } catch (_) {
+      return ([], {});
+    }
+  }
+
+  Future<void> _saveChannelsConfig(List<Channel> l, Set<String> applied) => prefs.setString(
+    'channels',
+    jsonEncode({
+      'version': 1,
+      'appliedPresetModelUpdates': applied.toList(),
+      'channels': [for (final c in l) c.toJson()],
+    }),
+  );
+
+  List<Channel> get channels => _channelsConfig().$1;
+
+  Future<void> saveChannels(List<Channel> l) => _saveChannelsConfig(l, _channelsConfig().$2);
+
+  Channel? channelById(String? id) {
+    for (final c in channels) {
+      if (c.id == id) return c;
+    }
+    return null;
+  }
+
+  /// 新增或更新（按 id）。
+  Future<void> upsertChannel(Channel c) {
+    final l = channels;
+    c.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    final i = l.indexWhere((x) => x.id == c.id);
+    if (i >= 0) {
+      l[i] = c;
+    } else {
+      l.add(c);
+    }
+    return saveChannels(l);
+  }
+
+  /// 删除渠道；选了它的功能清空（Proma：默认模型所在渠道被删就清掉）。
+  Future<void> removeChannel(String id) async {
+    await saveChannels(channels.where((c) => c.id != id).toList());
+    await setChannelKey(id, '');
+    for (final u in LlmUse.values) {
+      if (featureModel(u)?.channelId == id) await setFeatureModel(u, null);
+    }
+  }
+
+  String channelKey(String id) => _channelKeys[id] ?? '';
+
+  Future<void> setChannelKey(String id, String key) async {
+    _channelKeys[id] = key.trim();
+    await _writeSecure('channel_key_$id', key.trim());
+  }
+
+  /// 已启用的官方 DeepSeek 渠道的 Key（官方 DeepSeek 搜索服务没单独填 Key 时复用）。
+  String officialDeepSeekChannelKey() {
+    for (final c in channels) {
+      if (!c.enabled || c.provider != 'deepseek' || !isOfficialDeepSeekUrl(c.baseUrl)) continue;
+      final k = channelKey(c.id);
+      if (k.isNotEmpty) return k;
+    }
+    return '';
+  }
+
+  // ---------- 搜索服务 ----------
+
+  List<SearchServiceStored> get searchServices {
     try {
       return [
-        for (final x
-            in jsonDecode(prefs.getString('providers') ?? '[]') as List)
-          LlmProvider.fromJson((x as Map).cast<String, dynamic>()),
+        for (final x in jsonDecode(prefs.getString('search_services') ?? '[]') as List)
+          if (x is Map) SearchServiceStored.fromJson(x),
       ];
     } catch (_) {
       return [];
     }
   }
 
-  Future<void> saveProviders(List<LlmProvider> l) =>
-      prefs.setString('providers', jsonEncode([for (final p in l) p.toJson()]));
+  Future<void> saveSearchServices(List<SearchServiceStored> l) => prefs.setString('search_services', jsonEncode([for (final s in l) s.toJson()]));
 
-  LlmProvider? providerById(String? id) {
-    for (final p in providers) {
-      if (p.id == id) return p;
-    }
-    return null;
+  String searchKey(String id) => _searchKeys[id] ?? '';
+
+  Future<void> setSearchKey(String id, String key) async {
+    _searchKeys[id] = key.trim();
+    await _writeSecure('search_key_$id', key.trim());
   }
 
-  /// 新增或更新一个服务商（按 id）。
-  Future<void> upsertProvider(LlmProvider p) {
-    final l = providers;
-    final i = l.indexWhere((x) => x.id == p.id);
-    if (i >= 0) {
-      l[i] = p;
-    } else {
-      l.add(p);
-    }
-    return saveProviders(l);
+  Future<void> removeSearchService(String id) async {
+    await saveSearchServices(searchServices.where((s) => s.id != id).toList());
+    await setSearchKey(id, '');
   }
 
-  /// 按预设添加服务商；[name] 给自定义服务商起名。
-  Future<LlmProvider> addPreset(
-    ProviderPreset preset, {
-    String? name,
-    String? baseUrl,
-  }) async {
-    final l = providers;
-    var id = preset.kind;
-    while (l.any((x) => x.id == id)) {
-      id = '${preset.kind}_${newId().substring(0, 4)}';
-    }
-    final n = (name ?? '').trim();
-    final p = LlmProvider(
-      id: id,
-      kind: preset.kind,
-      name: n.isEmpty ? preset.name : n,
-      baseUrl: (baseUrl ?? preset.baseUrl).trim(),
-      models: [...preset.defaultModels],
-    );
-    l.add(p);
-    await saveProviders(l);
-    _keys.putIfAbsent(id, () => '');
-    return p;
-  }
+  String newSearchServiceId(String kind) => '$kind-${newId().substring(0, 6)}';
 
-  Future<void> renameProvider(String id, String name) async {
-    final p = providerById(id);
-    final n = name.trim();
-    if (p == null || n.isEmpty) return;
-    p.name = n;
-    await upsertProvider(p);
-  }
+  ResolvedSearchService? resolveSearch(SearchServiceStored s) => resolveService(s, searchKey(s.id), officialDeepSeekChannelKey());
 
-  /// 删一个模型；正在用它的功能改成「没选」。
-  Future<void> removeModel(String providerId, String modelId) async {
-    final p = providerById(providerId);
-    if (p == null) return;
-    p.removeModel(modelId);
-    await upsertProvider(p);
-    for (final u in LlmUse.values) {
-      final c = choice(u);
-      if (c.providerId == providerId && c.modelId == modelId) {
-        await setChoice(u, const ModelChoice());
-      }
-    }
-  }
+  /// 参与搜索的服务（已启用且配置完整），按顺序。
+  List<ResolvedSearchService> resolveSearchChain() => [
+    for (final s in searchServices)
+      if (s.enabled) ?resolveSearch(s),
+  ];
 
-  /// 异步读密钥（闪卡刷题的页面代码用）。
-  Future<String> providerKey(String id) async => keyOf(id);
-  Future<void> setProviderKey(String id, String key) => setKey(id, key);
+  List<DeepSeekFetchEndpoint> deepseekFetchChain() => [
+    for (final s in searchServices)
+      if (s.enabled && s.kind == 'deepseek')
+        if (resolveSearch(s) case final r?) DeepSeekFetchEndpoint(id: r.id, key: r.key, baseUrl: r.baseUrl, label: r.label),
+  ];
 
-  String keyOf(String providerId) => _keys[providerId] ?? '';
+  /// 联网工具执行上下文；搜索 / 抓取每发一次 HTTP 请求记一次「联网」调用。
+  WebToolsContext webContext(http.Client client) =>
+      WebToolsContext(resolveSearchChain(), deepseekFetchChain(), WebHttp(client, onRequest: () => bumpCall('search')));
 
-  Future<void> setKey(String providerId, String key) async {
-    _keys[providerId] = key.trim();
+  // ---------- 功能模型 ----------
+
+  ModelRef? featureModel(LlmUse u) {
     try {
-      if (key.trim().isEmpty) {
-        await secure.delete(key: 'key_$providerId');
-      } else {
-        await secure.write(key: 'key_$providerId', value: key.trim());
-      }
-    } catch (_) {}
-  }
-
-  Future<void> removeProvider(String id) async {
-    await saveProviders(providers.where((p) => p.id != id).toList());
-    await setKey(id, '');
-    for (final u in LlmUse.values) {
-      if (choice(u).providerId == id) await setChoice(u, const ModelChoice());
-    }
-  }
-
-  ModelChoice choice(LlmUse u) {
-    try {
-      return ModelChoice.fromJson(
-        (jsonDecode(prefs.getString('use_${u.name}') ?? '{}') as Map)
-            .cast<String, dynamic>(),
-      );
+      return ModelRef.fromJson(jsonDecode(prefs.getString('feature_${u.name}') ?? 'null'));
     } catch (_) {
-      return const ModelChoice();
+      return null;
     }
   }
 
-  Future<void> setChoice(LlmUse u, ModelChoice c) =>
-      prefs.setString('use_${u.name}', jsonEncode(c.toJson()));
+  Future<void> setFeatureModel(LlmUse u, ModelRef? r) =>
+      r == null ? prefs.remove('feature_${u.name}') : prefs.setString('feature_${u.name}', jsonEncode(r.toJson()));
 
-  // ---------- 联网设置 ----------
-
-  WebConfig get webConfig {
+  Map<String, dynamic> _thinkingMap() {
     try {
-      final raw = prefs.getString('web_cfg');
-      if (raw != null) {
-        return WebConfig.fromJson(
-          (jsonDecode(raw) as Map).cast<String, dynamic>(),
-        );
-      }
-    } catch (_) {}
-    // 旧版只有 web_mode
-    return WebConfig(
-      mode: prefs.getString('web_mode') == 'deep'
-          ? WebMode.deep
-          : WebMode.normal,
-    );
-  }
-
-  Future<void> setWebConfig(WebConfig c) =>
-      prefs.setString('web_cfg', jsonEncode(c.toJson()));
-
-  WebMode get webMode => webConfig.mode;
-
-  /// 联网模型现在会怎么联网（解析后的方式）；没选模型时是 none。
-  WebMethod resolvedWebMethod() {
-    final c = choice(LlmUse.web);
-    final p = providerById(c.providerId);
-    if (c.empty || p == null) return WebMethod.none;
-    return resolveWebMethod(webConfig, kind: p.kind, model: c.modelId!);
-  }
-
-  /// 联网设置有问题时的说明（没问题返回 null）。
-  String? webProblemNow() {
-    final c = choice(LlmUse.web);
-    final p = providerById(c.providerId);
-    if (c.empty || p == null) return null;
-    return webProblem(webConfig, kind: p.kind, model: c.modelId!);
-  }
-
-  // ---------- 思考强度 ----------
-
-  String _reasonKey(LlmUse use, String providerId, String model) =>
-      '${use.name}|$providerId|$model';
-
-  Map<String, dynamic> _reasonMap() {
-    try {
-      return (jsonDecode(prefs.getString('llm_reasoning') ?? '{}') as Map)
-          .cast<String, dynamic>();
+      return (jsonDecode(prefs.getString('feature_thinking') ?? '{}') as Map).cast<String, dynamic>();
     } catch (_) {
       return {};
     }
   }
 
-  /// 用户给这个功能 + 模型选的思考档位（没选过返回 null）。
-  String? reasoningStored(LlmUse use, String providerId, String model) =>
-      _reasonMap()[_reasonKey(use, providerId, model)] as String?;
-
-  Future<void> setReasoning(
-    LlmUse use,
-    String providerId,
-    String model,
-    String? level,
-  ) {
-    final j = _reasonMap();
-    final k = _reasonKey(use, providerId, model);
-    if (level == null || level.isEmpty) {
-      j.remove(k);
-    } else {
-      j[k] = level;
-    }
-    return prefs.setString('llm_reasoning', jsonEncode(j));
+  /// 功能的思考档位；没设过时用模型声明的默认档位，再没有就关闭（和 Proma Chat 一样默认不思考）。
+  String featureThinking(LlmUse u) {
+    final v = _thinkingMap()[u.name];
+    if (v is String && v.isNotEmpty) return v;
+    final t = client(u);
+    return t?.modelInfo.thinking?.defaultLevel ?? 'off';
   }
 
-  /// 实际生效的档位：用户选过就用选的；没选过时，能关思考的模型默认关（省额度、快），不能关的用接口默认值。
-  String? reasoningFor(LlmUse use, LlmProvider p, String model) {
-    final spec = Reasoning.of(p.kind, model);
-    if (spec == null) return null;
-    final stored = reasoningStored(use, p.id, model);
-    if (stored != null && spec.levels.any((l) => l.id == stored)) return stored;
-    return spec.levels.any((l) => l.id == 'none') ? 'none' : spec.defaultId;
+  Future<void> setFeatureThinking(LlmUse u, String? level) {
+    final m = _thinkingMap();
+    if (level == null) {
+      m.remove(u.name);
+    } else {
+      m[u.name] = level;
+    }
+    return prefs.setString('feature_thinking', jsonEncode(m));
+  }
+
+  /// 每日推荐时让模型联网（Proma Chat 的地球开关）。
+  bool get recWeb => prefs.getBool('rec_web') ?? true;
+  set recWeb(bool v) => prefs.setBool('rec_web', v);
+
+  /// 升级时的一次性提示（显示后清掉）。
+  String? get migrationNotice => prefs.getString('migration_notice');
+  Future<void> clearMigrationNotice() => prefs.remove('migration_notice');
+
+  /// 功能可用时返回渠道 + 模型 + Key；否则返回 null，并在 [why] 里写原因。
+  /// （Proma assertEnabledModelForChannel：渠道存在且已启用、模型已启用）
+  FeatureTarget? client(LlmUse u, {List<String>? why}) {
+    final r = featureModel(u);
+    final ch = channelById(r?.channelId);
+    if (r == null || ch == null) {
+      why?.add('还没给「${llmUseNames[u]}」选模型，请到「我的 → AI 模型」设置');
+      return null;
+    }
+    if (!ch.enabled) {
+      why?.add('渠道「${ch.name}」未启用，请到「我的 → AI 模型」打开');
+      return null;
+    }
+    final m = ch.model(r.modelId);
+    if (m == null || !m.enabled) {
+      why?.add('模型「${r.modelId}」未在渠道「${ch.name}」中启用，请到「我的 → AI 模型」检查');
+      return null;
+    }
+    final key = channelKey(ch.id);
+    if (key.isEmpty) {
+      why?.add('${ch.name} 还没有填写 API Key，请到「我的 → AI 模型」填写');
+      return null;
+    }
+    return FeatureTarget(ch, m, key);
+  }
+
+  /// 识图功能选的模型能不能看图（模型上的「能看图」标记）。
+  bool modelCanSee(LlmUse u) => client(u)?.modelInfo.vision ?? false;
+
+  String choiceLabel(LlmUse u) {
+    final r = featureModel(u);
+    final ch = channelById(r?.channelId);
+    if (r == null || ch == null) return '未设置';
+    return '${ch.name} · ${ch.model(r.modelId)?.name ?? r.modelId}';
   }
 
   // ---------- 调用次数（按天、按用途；只在本机计数） ----------
 
   Map<String, dynamic> _callMap() {
     try {
-      return (jsonDecode(prefs.getString('ai_calls') ?? '{}') as Map)
-          .cast<String, dynamic>();
+      return (jsonDecode(prefs.getString('ai_calls') ?? '{}') as Map).cast<String, dynamic>();
     } catch (_) {
       return {};
     }
   }
 
-  /// 记一次对话请求。[use]：web / general / vision / test。
+  /// 记一次请求。[use]：general / vision / search / test（旧版还有 web）。
   /// 前台和后台是两个 isolate，各有各的缓存，所以先 reload 再写。
   Future<void> bumpCall(String use) async {
     try {
@@ -306,53 +384,6 @@ class Settings {
     return n;
   }
 
-  /// 某个用途的客户端；没选模型或没密钥时返回 null（[why] 里写原因）。
-  LlmClient? client(LlmUse u, {List<String>? why}) {
-    final c = choice(u);
-    final p = providerById(c.providerId);
-    if (c.empty || p == null) {
-      why?.add('还没给「${llmUseNames[u]}」选模型，请到「我的 → AI 模型」设置');
-      return null;
-    }
-    final key = keyOf(p.id);
-    if (key.isEmpty && !ProviderPreset.of(p.kind).keyOptional) {
-      why?.add('${p.name} 还没有填写 API 密钥，请到「我的 → AI 模型」填写');
-      return null;
-    }
-    final wc = webConfig;
-    return LlmClient(
-      baseUrl: p.baseUrl,
-      apiKey: key,
-      model: c.modelId!,
-      kind: p.kind,
-      reasoning: reasoningFor(u, p, c.modelId!),
-      webMethod: u == LlmUse.web
-          ? resolveWebMethod(wc, kind: p.kind, model: c.modelId!)
-          : WebMethod.none,
-      webExtra: wc.extraMap ?? const {},
-      onRequest: () => bumpCall(u.name),
-    );
-  }
-
-  /// 这个用途选的模型能不能看图（按名字猜，或者用户在模型上标了「能看图」）。
-  bool modelCanSee(LlmUse u) {
-    final c = choice(u);
-    final p = providerById(c.providerId);
-    if (c.empty || p == null) return false;
-    return p.canSee(c.modelId!);
-  }
-
-  /// 界面上显示的模型名（有昵称显示昵称）。
-  String modelLabel(String? providerId, String model) =>
-      providerById(providerId)?.labelOf(model) ?? model;
-
-  String choiceLabel(LlmUse u) {
-    final c = choice(u);
-    final p = providerById(c.providerId);
-    if (c.empty || p == null) return '未设置';
-    return '${p.name} · ${p.labelOf(c.modelId!)}';
-  }
-
   // ---------- 时间与提醒 ----------
 
   int get dayStartHour => prefs.getInt('day_start_hour') ?? 0;
@@ -366,13 +397,11 @@ class Settings {
   set threshold(double v) => prefs.setDouble('threshold', v);
 
   String? get firstWeek => prefs.getString('first_week');
-  set firstWeek(String? w) =>
-      w == null ? prefs.remove('first_week') : prefs.setString('first_week', w);
+  set firstWeek(String? w) => w == null ? prefs.remove('first_week') : prefs.setString('first_week', w);
 
   /// 第一次使用的那天（统计从这天算起）。
   String? get firstDay => prefs.getString('first_day');
-  set firstDay(String? d) =>
-      d == null ? prefs.remove('first_day') : prefs.setString('first_day', d);
+  set firstDay(String? d) => d == null ? prefs.remove('first_day') : prefs.setString('first_day', d);
 
   int get settleHour => prefs.getInt('settle_hour') ?? 18;
   int get settleNotifyHour => prefs.getInt('settle_notify_hour') ?? 20;
@@ -408,9 +437,7 @@ class Settings {
   bool get onboardingDone => prefs.getBool('onboarding_done') ?? false;
   set onboardingDone(bool v) => prefs.setBool('onboarding_done', v);
 
-  List<String> get domains =>
-      prefs.getStringList('domains') ??
-      const ['Python', '英语', '数学', '物理', '机器学习', '阅读', '其他'];
+  List<String> get domains => prefs.getStringList('domains') ?? const ['Python', '英语', '数学', '物理', '机器学习', '阅读', '其他'];
   set domains(List<String> l) => prefs.setStringList('domains', l);
 
   // ---------- 正在进行的计时（应用被杀也不丢） ----------
@@ -425,20 +452,18 @@ class Settings {
     }
   }
 
-  Future<void> setRunningTimer(Map<String, dynamic>? v) async => v == null
-      ? await prefs.remove('running_timer')
-      : await prefs.setString('running_timer', jsonEncode(v));
+  Future<void> setRunningTimer(Map<String, dynamic>? v) async =>
+      v == null ? await prefs.remove('running_timer') : await prefs.setString('running_timer', jsonEncode(v));
 
   // ---------- 备份 ----------
 
   static const backupKeys = [
-    'providers',
-    'use_web',
-    'use_general',
-    'use_vision',
-    'web_mode',
-    'web_cfg',
-    'llm_reasoning',
+    'channels',
+    'search_services',
+    'feature_general',
+    'feature_vision',
+    'feature_thinking',
+    'rec_web',
     'day_start_hour',
     'threshold',
     'first_week',
@@ -460,36 +485,74 @@ class Settings {
       if (prefs.get(k) != null) k: prefs.get(k),
     if (withKeys)
       '_api_keys': {
-        for (final e in _keys.entries)
-          if (e.value.isNotEmpty) e.key: e.value,
+        for (final e in _channelKeys.entries)
+          if (e.value.isNotEmpty) 'channel:${e.key}': e.value,
+        for (final e in _searchKeys.entries)
+          if (e.value.isNotEmpty) 'search:${e.key}': e.value,
       },
   };
+
+  /// v0.1.1 及以前的备份里的 AI 字段（恢复时再走一遍迁移）。
+  static const legacyBackupKeys = ['providers', 'use_web', 'use_general', 'use_vision', 'web_mode', 'web_cfg', 'llm_reasoning'];
+
+  Future<void> _put(String k, Object? v) async {
+    if (v is bool) {
+      await prefs.setBool(k, v);
+    } else if (v is int) {
+      await prefs.setInt(k, v);
+    } else if (v is double) {
+      await prefs.setDouble(k, v);
+    } else if (v is String) {
+      await prefs.setString(k, v);
+    } else if (v is List) {
+      await prefs.setStringList(k, [for (final x in v) '$x']);
+    }
+  }
 
   Future<void> restore(Map<String, dynamic> m) async {
     for (final k in backupKeys) {
       final v = m[k];
-      if (v == null) continue;
-      if (v is bool) {
-        await prefs.setBool(k, v);
-      } else if (v is int) {
-        await prefs.setInt(k, v);
-      } else if (v is double) {
-        await prefs.setDouble(k, v);
-      } else if (v is String) {
-        await prefs.setString(k, v);
-      } else if (v is List) {
-        await prefs.setStringList(k, [for (final x in v) '$x']);
-      }
+      if (v != null) await _put(k, v);
     }
-    final keys = m['_api_keys'];
-    if (keys is Map) {
+    final keys = m['_api_keys'] is Map ? (m['_api_keys'] as Map) : const {};
+    final legacy = m['channels'] == null && m['providers'] != null;
+    if (legacy) {
+      for (final k in legacyBackupKeys) {
+        if (m[k] != null) await _put(k, m[k]);
+      }
       for (final e in keys.entries) {
-        await setKey('${e.key}', '${e.value}');
+        if (!'${e.key}'.contains(':')) await _writeSecure('key_${e.key}', '${e.value}');
       }
+      await _migrateLegacy();
+      await _ensureChannelDefaults();
     }
-    for (final p in providers) {
-      _keys.putIfAbsent(p.id, () => '');
+    for (final e in keys.entries) {
+      final k = '${e.key}';
+      if (k.startsWith('channel:')) await setChannelKey(k.substring(8), '${e.value}');
+      if (k.startsWith('search:')) await setSearchKey(k.substring(7), '${e.value}');
+    }
+    for (final c in channels) {
+      _channelKeys[c.id] = await _readSecure('channel_key_${c.id}');
+    }
+    for (final s in searchServices) {
+      _searchKeys[s.id] = await _readSecure('search_key_${s.id}');
     }
     Clock.dayStartHour = dayStartHour;
   }
+}
+
+/// 两个功能：整理词条与点评（含每日推荐）、识图。
+enum LlmUse { general, vision }
+
+const llmUseNames = {LlmUse.general: '整理词条与点评', LlmUse.vision: '识图'};
+
+const llmUseHints = {LlmUse.general: '每日推荐（可联网）、AI 帮我填、周结算点评。', LlmUse.vision: '识别截图里的数据（睡眠、运动、训练软件成绩、屏幕时间等），只能选标了「能看图」的模型。'};
+
+/// 功能实际要用的渠道 + 模型 + Key。
+class FeatureTarget {
+  final Channel channel;
+  final ChannelModel modelInfo;
+  final String apiKey;
+  const FeatureTarget(this.channel, this.modelInfo, this.apiKey);
+  String get model => modelInfo.id;
 }

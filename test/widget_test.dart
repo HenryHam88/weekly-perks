@@ -9,6 +9,10 @@ import 'package:weekly_perks/main.dart';
 import 'package:weekly_perks/services/repo.dart';
 import 'package:weekly_perks/services/settings.dart';
 import 'package:weekly_perks/state.dart';
+import 'package:weekly_perks/services/ai/channels.dart';
+import 'package:weekly_perks/ui/ai/channel_form_page.dart';
+import 'package:weekly_perks/ui/ai/web_search_settings_page.dart';
+import 'package:weekly_perks/ui/ai_settings_page.dart';
 import 'package:weekly_perks/ui/import_page.dart';
 import 'package:weekly_perks/ui/perk_editor_page.dart';
 import 'package:weekly_perks/ui/settle_page.dart';
@@ -39,7 +43,12 @@ void main() {
   Future<void> show(WidgetTester t, AppState st, Widget w) async {
     t.view.physicalSize = const Size(1080, 2340);
     t.view.devicePixelRatio = 2.75;
-    await t.pumpWidget(ChangeNotifierProvider.value(value: st, child: MaterialApp(home: w)));
+    await t.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: st,
+        child: MaterialApp(home: w),
+      ),
+    );
     await t.runAsync(() => Future.delayed(const Duration(milliseconds: 300)));
     await t.pump();
     await t.pump(const Duration(milliseconds: 300));
@@ -75,5 +84,38 @@ void main() {
     await show(t, st, const ImportPage());
     expect(find.textContaining('改为手动填写'), findsOneWidget);
     expect(t.takeException(), isNull);
+  });
+
+  testWidgets('AI 模型页：模型配置、渠道表单（思考声明）、联网搜索列表与各类编辑页', (t) async {
+    final st = await boot(t);
+    await show(t, st, const AiSettingsPage());
+    expect(find.text('模型配置'), findsOneWidget);
+    expect(find.text('DeepSeek'), findsOneWidget);
+    expect(find.text('整理词条与点评'), findsOneWidget);
+    await show(t, st, const ChannelFormPage());
+    expect(find.text('添加模型配置'), findsOneWidget);
+    final ds = st.settings.channels.single;
+    await show(t, st, ChannelFormPage(key: const ValueKey('edit'), channel: ds));
+    expect(find.text('编辑模型配置'), findsOneWidget);
+    expect(find.text('已启用模型'), findsOneWidget);
+    await t.drag(find.byType(ListView), const Offset(0, -500));
+    await t.pump();
+    await t.tap(find.textContaining('自动 · ').first);
+    await t.pump();
+    expect(find.text('控制方式'), findsOneWidget);
+    await t.drag(find.byType(ListView), const Offset(0, -300));
+    await t.pump();
+    await t.tap(find.text('档位').first);
+    await t.pump();
+    expect(find.text('可用档位'), findsOneWidget);
+    await show(t, st, const WebSearchSettingsPage());
+    expect(find.text('搜索服务'), findsOneWidget);
+    expect(find.textContaining('当前没有可用的搜索服务'), findsOneWidget);
+    for (final k in ['deepseek', 'bocha', 'google', 'searxng', 'custom', 'model']) {
+      await show(t, st, SearchServiceEditorPage(key: ValueKey(k), kind: k));
+      expect(find.textContaining('添加：'), findsOneWidget, reason: k);
+    }
+    expect(t.takeException(), isNull);
+    expect(providerOptions, contains('deepseek'));
   });
 }
